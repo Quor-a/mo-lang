@@ -23,12 +23,12 @@ fn stoi(s: i64) -> i64 {
     if load8(s) == 45 { neg = 1; i = 1; }
     while i < 64 {
         let c: i64 = load8(s + i);
-        if c < 48 { if c != 0 { return neg * (0 - n); } return neg * (0 - n); }
-        if c > 57 { return neg * (0 - n); }
+        if c < 48 { if c != 0 { if neg == 1 { return 0 - n; } return n; } if neg == 1 { return 0 - n; } return n; }
+        if c > 57 { if neg == 1 { return 0 - n; } return n; }
         n = n * 10 + (c - 48);
         i = i + 1;
     }
-    return neg * (0 - n);
+    if neg == 1 { return 0 - n; } return n;
 }
 # head [-n N] [file]：默认前 10 行
 fn main() -> i64 {
@@ -36,6 +36,20 @@ fn main() -> i64 {
     let argi: i64 = 1;
     if argc() >= 3 {
         if load8(argv(1) + 1) == 110 { nl = stoi(argv(2)); argi = 3; }
+    }
+    # 兼容 head -3 [file]（-N 直接是行数）
+    if argi == 1 {
+        if load8(argv(1)) == 45 {
+            if load8(argv(1) + 1) != 110 {
+                if load8(argv(1) + 1) >= 48 {
+                    if load8(argv(1) + 1) <= 57 { nl = stoi(argv(1) + 1); argi = 2; }
+                }
+            }
+        }
+    }
+    # 兼容 head -3 形式（无文件时读 stdin）
+    if argc() == 2 {
+        if load8(argv(1)) == 45 { nl = stoi(argv(1) + 1); argi = 2; }
     }
     let fd: i64 = 0;
     if argi < argc() {

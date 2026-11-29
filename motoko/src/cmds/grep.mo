@@ -23,12 +23,12 @@ fn stoi(s: i64) -> i64 {
     if load8(s) == 45 { neg = 1; i = 1; }
     while i < 64 {
         let c: i64 = load8(s + i);
-        if c < 48 { if c != 0 { return neg * (0 - n); } return neg * (0 - n); }
-        if c > 57 { return neg * (0 - n); }
+        if c < 48 { if c != 0 { if neg == 1 { return 0 - n; } return n; } if neg == 1 { return 0 - n; } return n; }
+        if c > 57 { if neg == 1 { return 0 - n; } return n; }
         n = n * 10 + (c - 48);
         i = i + 1;
     }
-    return neg * (0 - n);
+    if neg == 1 { return 0 - n; } return n;
 }
 # grep 固定串 [文件]（逐行子串匹配）
 fn main() -> i64 {
@@ -50,14 +50,14 @@ fn main() -> i64 {
     while i <= n {
         if load8(buf + i) == 10 {
             store8(buf + i, 0);
-            if match(buf + ls, pat, plen) == 1 { emit(buf + ls); emit("\n"); }
+            if match_str(buf + ls, pat, plen) == 1 { emit(buf + ls); emit("\n"); }
             ls = i + 1;
         }
         i = i + 1;
     }
     return 0;
 }
-fn match(s: i64, pat: i64, plen: i64) -> i64 {
+fn match_str(s: i64, pat: i64, plen: i64) -> i64 {
     let slen: i64 = strlen(s);
     if plen > slen { return 0; }
     let i: i64 = 0;
