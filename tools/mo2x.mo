@@ -31,6 +31,7 @@ var T_FS: i64 = 4;          # freestanding C：无 libc，内联汇编 syscall
 var T_KERN: i64 = 5;
 var KERN_ARCH: i64 = 1;      # 内核目标架构：1=x86(VGA+端口)  2=aarch64(UART MMIO)        # 内核目标：无 libc，VGA + 端口 I/O（无系统调用）
 var T_UEFI: i64 = 6;        # UEFI 目标：固件环境，输出走 ConOut 协议
+var T_SO: i64 = 7;          # 共享库目标：C 系 + 非 static 顶层函数，gcc -shared 成 .so
 var FS_ARCH: i64 = 0;      # 1=x86_64  2=aarch64  3=riscv64
 # *at 版本适配：aarch64/riscv64 只有 openat/mkdirat/unlinkat/newfstatat/faccessat，
 # 比 x86-64 的 open/mkdir/unlink/stat/access 多一个 dfd 首参（部分还多一个 flags 尾参）。
@@ -5849,6 +5850,7 @@ fn emit_sig() -> i64 {
             let t: i64 = 0;
             if selfinj == 1 { t = CURRIMPL; }
             else { t = ident(); }
+            if streq(t, "str") == 1 { strv_add(pn); }   # v1.1230: str 形参入 strv —— str+str 拼接改写需要识别形参
             let tk: i64 = 4;
             if streq(t, "i64") == 1 { if isarr == 1 { strcat(&ps, "long long*"); } else { strcat(&ps, "long long"); } tk = 0; }
             else {
@@ -8028,7 +8030,7 @@ fn pass_file(i: i64, kind: i64) -> i64 {
                         } else {
                         if kind == 2 {
                             if is_gen() == 1 { skip_balanced(); } else { if is_c_like() == 1 {
-                                outs("static ");
+                                if TGT != T_SO { outs("static "); }   # cso：导出
                                 emit_sig();
                                 outs(";");
                                 nl();
@@ -8046,7 +8048,7 @@ fn pass_file(i: i64, kind: i64) -> i64 {
                                         if NEMITF < 256 { EMITFH[NEMITF] = duph; NEMITF = NEMITF + 1; }
                                         # v1.1198: PTRV/ARRV 是作用域表 —— 不清会跨函数/文件误命中
                                         #（str.mo 的 i64 局部 m 命中陈旧 ptr 名 m → 假 cast + 池偏移崩溃）
-                                        if is_c_like() == 1 { outs("static "); }
+                                        if is_c_like() == 1 && TGT != T_SO { outs("static "); }   # cso：全部顶层 fn 导出
                                         emit_sig(); emit_block_body();
                                     } else { skip_balanced(); }
                                 }
@@ -8294,6 +8296,7 @@ fn fs_sysno(n: i64) -> i64 {
     FS_ATTAIL = 0;
     FS_ATVAL = 0 - 100;
     if TGT == T_C { return n; }            # c 目标：mo_syscall 走 libc，号透传
+    if TGT == T_SO { return n; }           # cso：同 c，libc 透传
     if FS_ARCH == 1 { return n; }          # x86-64：源码写的就是它
     if FS_ARCH == 2 { return fs_sysno_generic(n); }
     if FS_ARCH == 3 { return fs_sysno_generic(n); }   # riscv64 同为 asm-generic 表
@@ -8470,6 +8473,7 @@ fn is_c_like() -> i64 {
     if TGT == T_KERN { return 1; }
     if TGT == T_UEFI { return 1; }
     if TGT == T_C { return 1; }
+    if TGT == T_SO { return 1; }   # 共享库：C 系发射路径全复用，仅去 static + 去 main
     if TGT == T_FS { return 1; }
     return 0;
 }
@@ -8885,7 +8889,7 @@ fn emit_header() -> i64 {
         line("static long long mo_arr_hasb(unsigned char* a, long long n, long long v){ long long i; for(i=0;i<n;i++){ if(a[i]==v) return 1; } return 0; }");
         line("static long long mo_arr_hass(unsigned char** a, long long n, unsigned char* v){ long long i; for(i=0;i<n;i++){ if(mo_swstrcmp((unsigned char*)a[i],(unsigned char*)v)==0) return 1; } return 0; }");
         line("static void assert_(long c, const char* m){ if(!c){ fprintf(stderr, \"%s\", m); if(__mjn>0){ __mje=2; longjmp(__mjb[__mjn],1); } exit(1);} }");
-        line("static long long mo_main(void);");
+        if TGT == T_SO { line("long long mo_main(void);"); } else { line("static long long mo_main(void);"); }
         return 0;
     }
     if TGT == T_JS {
@@ -9204,7 +9208,9 @@ fn emit_footer() -> i64 {
         return 0;
     }
     if is_c_like() == 1 {
-        line("int main(int argc, char** argv){ __mo_argc=argc; __mo_argv=(unsigned char**)argv; return (int)mo_main(); }");
+        if TGT != T_SO {
+            line("int main(int argc, char** argv){ __mo_argc=argc; __mo_argv=(unsigned char**)argv; return (int)mo_main(); }");
+        }
         return 0;
     }
     if TGT == T_JS {
@@ -9652,6 +9658,7 @@ fn g_block() -> i64 {
 # （墨语言的 else 必须紧跟 }，深层嵌套极易写错）
 fn target_id(t: i64) -> i64 {
     if streq(t, "c") == 1 { TGT = T_C; return 1; }
+    if streq(t, "cso") == 1 { TGT = T_SO; return 1; }   # 共享库：全部顶层 fn 导出
     if streq(t, "js") == 1 { TGT = T_JS; return 1; }
     if streq(t, "py") == 1 { TGT = T_PY; return 1; }
     if streq(t, "perl") == 1 { set_profile(T_PERL); return 1; }
