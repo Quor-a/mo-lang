@@ -6,9 +6,11 @@
 #   mpkg show <name>                   显示包信息
 #   mpkg mo-init / mo-fetch ...        墨语言源码包（透传 lib/mopkg 能力见 mopkglib）
 # 数据库：$ROOT/var/lib/mpkg/status（dpkg 兼容格式：Package/Version/Architecture/Files）
-# 已知限制（如实）：data.tar.xz / data.tar.zst 暂不支持（当前支持 gzip 与未压缩成员）；
+# data.tar.xz 支持：纯墨 xz 解码器（lib/xz.mo）流式解包（xz_file）。
+# 已知限制（如实）：data.tar.zst 暂不支持（当前支持 gzip/xz 与未压缩成员）；
 #   依赖解析不做（装 .deb 不检查 Depends）；不执行维护脚本。
 import "archive.mo";
+import "xz.mo";
 import "io.mo";
 import "fs.mo";
 import "dir.mo";
@@ -234,11 +236,16 @@ fn install_deb(deb: ptr) -> i64 {
     # 2) 提取 data.tar.gz（或未压缩 data.tar）→ 解包到 ROOT
     let dn: i64 = ar_find_member(deb, "data.tar.gz", "/tmp/mpkg_data.tgz");
     let gzipped: i64 = 1;
+    if dn < 0 { dn = ar_find_member(deb, "data.tar.xz", "/tmp/mpkg_data.xz"); gzipped = 2; }
     if dn < 0 {
         dn = ar_find_member(deb, "data.tar", "/tmp/mpkg_data.tar");
         gzipped = 0;
     }
-    if dn < 0 { eputs("mpkg: no data.tar(.gz)\n"); return 1; }
+    if dn < 0 { eputs("mpkg: no data.tar(.gz/.xz)\n"); return 1; }
+    if gzipped == 2 {
+        let xr: i64 = xz_file("/tmp/mpkg_data.xz", "/tmp/mpkg_data.tar");
+        if xr != 0 { eputs("mpkg: xz decode data.tar.xz failed rc="); eputs(itoa(xr)); eputs("\n"); return 1; }
+    }
     if gzipped == 1 {
         let gr: i64 = gunzip_file("/tmp/mpkg_data.tgz", "/tmp/mpkg_data.tar");
     if gr != 0 { eputs("mpkg: gunzip data failed rc="); eputs(itoa(gr)); eputs("\n"); return 1; }
