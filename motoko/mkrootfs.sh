@@ -24,11 +24,12 @@ for f in "$HERE"/motoko/src/cmds/*.mo; do
 done
 echo "coreutils: $ok 个编译完成"
 
-# 2) mpkg 包管理器
-echo "== 编译 mpkg =="
+# 2) mpkg 包管理器 + mosh（Mo 原生 shell，root 默认 shell）
+echo "== 编译 mpkg / mosh =="
 B="$HERE/motoko/build"
 "$CC" "$B/mpkg.mo" "$TARGET/usr/bin/mpkg" > /dev/null
-echo "mpkg: 编译完成"
+"$CC" "$HERE/examples/mosh.mo" "$TARGET/usr/bin/mosh" > /dev/null
+echo "mpkg/mosh: 编译完成"
 
 # 3) 借 Ubuntu 的 bash（需保证 /bin/bash 存在）
 echo "== 借用 Ubuntu bash =="
@@ -46,7 +47,7 @@ fi
 # 4) /etc 骨架
 echo "motoko LTS (dev snapshot)" > "$TARGET/etc/hostname"
 cat > "$TARGET/etc/passwd" <<'EOF'
-root:x:0:0:root:/root:/bin/bash
+root:x:0:0:root:/root:/usr/bin/mosh
 EOF
 cat > "$TARGET/etc/group" <<'EOF'
 root:x:0:
