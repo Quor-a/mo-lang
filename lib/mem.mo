@@ -45,3 +45,19 @@ fn heap_reset() -> i64 {
     hp = hb;
     return hp;
 }
+
+# 堆水位标记/回拨：给「顶层调用入口」用 —— 调用前 heap_mark() 记下 hp，
+# 调用后 heap_reset_to(mark) 把 hp 拨回 mark，本次调用产生的临时分配全部
+# 作废复用。要求 mark 之下不能有本次调用还要继续用的活跃对象。
+fn heap_mark() -> i64 {
+    return hp;
+}
+
+fn heap_reset_to(m: i64) -> i64 {
+    if m >= hb {
+        if hp > m {
+            hp = m;
+        }
+    }
+    return 0;
+}

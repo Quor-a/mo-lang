@@ -145,6 +145,10 @@ var ED_ZERO: i64 = 0;
 var ED_ONE: i64 = 0;
 var ED_INIT2: i64 = 0;
 var ED_L: i64 = 0;
+var ED_HWM: i64 = 0;
+var ED_D2: i64 = 0;
+var ED_SQRTM1: i64 = 0;
+var ED_POW_K: i64 = 0;
 
 fn ed_init() -> i64 {
     if ED_INIT2 == 1 { return 0; }
@@ -154,6 +158,12 @@ fn ed_init() -> i64 {
     ED_D = fe_mul(fe_from_i64(0 - 121665), fe_inv(fe_from_i64(121666)));
     ED_ZERO = big_from_i64(0);
     ED_ONE = big_from_i64(1);
+    ED_L = big_from_str("7237005577332262213973186563042994240857116359379907606001950938285454250989");
+    ED_POW_K = big_divmod(big_sub(FE_P, big_from_i64(5)), big_from_i64(8));
+    ED_SQRTM1 = fe_pow(big_from_i64(2), big_divmod(big_sub(FE_P, big_from_i64(1)), big_from_i64(4)));
+    ED_D2 = fe_add(ED_D, ED_D);
+    FE_EXP = big_sub(FE_P, big_from_i64(2));
+    ED_HWM = heap_mark();
     ED_INIT2 = 1;
     return 0;
 }
@@ -181,7 +191,6 @@ fn ed_base(p: i64) -> i64 {
     return 0;
 }
 
-var ED_D2: i64 = 0;
 
 fn ed_add(p3: i64, p1: i64, p2: i64) -> i64 {
     if ED_D2 == 0 { ED_D2 = fe_add(ED_D, ED_D); }
@@ -287,6 +296,8 @@ fn ed_clamp(h: i64, out: i64) -> i64 {
 
 # ===== 公钥 =====
 fn ed_pubkey(sk: i64, pk: i64) -> i64 {
+    if ED_HWM > 0 { heap_reset_to(ED_HWM); }
+    let m0: i64 = heap_mark();
     let h: [64] byte = 0;
     sha512(sk, 32, &h);
     let a: [32] byte = 0;
@@ -302,6 +313,8 @@ fn ed_pubkey(sk: i64, pk: i64) -> i64 {
 
 # ===== 签名 =====
 fn ed_sign(sk: i64, msg: i64, mlen: i64, sig: i64) -> i64 {
+    if ED_HWM > 0 { heap_reset_to(ED_HWM); }
+    let m0: i64 = heap_mark();
     let h: [64] byte = 0;
     sha512(sk, 32, &h);
     let a: [32] byte = 0;
@@ -353,8 +366,6 @@ fn ed_sign(sk: i64, msg: i64, mlen: i64, sig: i64) -> i64 {
 
 
 # ===== 验证 =====
-var ED_SQRTM1: i64 = 0;
-var ED_POW_K: i64 = 0;
 
 fn ed_decode(pk: i64) -> i64 {
     let yb: [32] byte = 0;
@@ -395,6 +406,8 @@ fn ed_decode(pk: i64) -> i64 {
 }
 
 fn ed_verify(pk: i64, msg: i64, mlen: i64, sig: i64) -> i64 {
+    if ED_HWM > 0 { heap_reset_to(ED_HWM); }
+    let m0: i64 = heap_mark();
     let sbytes: [32] byte = 0;
     let i: i64 = 0;
     while i < 32 {
