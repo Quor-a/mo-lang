@@ -17,6 +17,7 @@ CC=aarch64-linux-gnu-gcc
 rm -rf "$TARGET"
 mkdir -p "$TARGET"/{usr/bin,etc,tmp,var/lib/mpkg,proc,sys,dev,root,home}
 ln -sf usr/bin "$TARGET/bin"
+ln -sf mosh "$TARGET/usr/bin/sh"    # POSIX 惯例入口：/bin/sh -> mosh
 ln -sf ../usr/bin "$TARGET/usr/bin" 2>/dev/null || true
 
 echo "== 交叉编译 coreutils → $TARGET/usr/bin =="
