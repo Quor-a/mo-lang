@@ -37,12 +37,14 @@ fn main() -> i64 {
     if argc() >= 3 {
         if load8(argv(1) + 1) == 110 { nl = stoi(argv(2)); argi = 3; }
     }
-    # 兼容 head -3 [file]（-N 直接是行数）
+    # 兼容 head -3 [file]（-N 直接是行数）—— argc 必须 >= 2 才能 argv(1)
     if argi == 1 {
-        if load8(argv(1)) == 45 {
-            if load8(argv(1) + 1) != 110 {
-                if load8(argv(1) + 1) >= 48 {
-                    if load8(argv(1) + 1) <= 57 { nl = stoi(argv(1) + 1); argi = 2; }
+        if argc() >= 2 {
+            if load8(argv(1)) == 45 {
+                if load8(argv(1) + 1) != 110 {
+                    if load8(argv(1) + 1) >= 48 {
+                        if load8(argv(1) + 1) <= 57 { nl = stoi(argv(1) + 1); argi = 2; }
+                    }
                 }
             }
         }

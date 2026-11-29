@@ -1441,6 +1441,15 @@ fn emit_primary() -> i64 {
                             outs(&av2);
                             outs(",");
                         }
+                        # ATINS==3：第 1 个实参发射完之后插 dfd（symlinkat(target, -100, linkpath)）
+                        # 循环体开头已 emit 过 ","，这里不能再带前导逗号
+                        if FS_ATINS == 3 && na == 1 {
+                            outs("(long)");
+                            let av3: [24] byte = 0;
+                            utoa(FS_ATVAL, &av3, 10);
+                            outs(&av3);
+                            outs(",");
+                        }
                         outs("(long)");
                         # v1.1219: aarch64 O_DIRECTORY 改写（openat 的 flags 实参）
                         if FS_FLMOD == 1 && na == 2 && cur_k() == 2 && streq(cur_s(), "65536") == 1 {
@@ -1458,7 +1467,10 @@ fn emit_primary() -> i64 {
                 # C 要求实参给满，缺的必须补 0 —— 否则 zigcc 直接报
                 # "too few arguments to function call"，构建失败。
                 # 顺带解决了"每次都得手写满 7 个参数"这个可用性问题。
-                let tot: i64 = na + FS_ATINS + FS_ATTAIL;
+                # ATINS==3 只插 1 个 dfd（在第 1 参后），计数按 1
+                let atins_c: i64 = FS_ATINS;
+                if atins_c == 3 { atins_c = 1; }
+                let tot: i64 = na + atins_c + FS_ATTAIL;
                 if tot > 6 {
                     return err("syscall 实参过多：适配 *at 版本后超出 mo_syscall 的 7 个形参");
                 }
@@ -8372,7 +8384,14 @@ fn fs_sysno_generic(n: i64) -> i64 {
     if n == 89  { return 96;  }   # set_tid_address
     if n == 96  { return 169; }   # gettimeofday
     if n == 82  { FS_ATINS = 2; return 38;  }   # rename → renameat(-100,old,-100,new)
+    if n == 86  { FS_ATINS = 2; FS_ATTAIL = 1; return 36; }   # link → linkat(-100,old,-100,new,0)
+    if n == 88  { FS_ATINS = 3; return 37;  }   # symlink → symlinkat(target,-100,linkpath)（dfd 在第 1 参之后）
     if n == 90  { FS_ATINS = 1; return 53;  }   # chmod → fchmodat(AT_FDCWD,...)
+    if n == 102 { return 174; }   # getuid
+    if n == 104 { return 177; }   # geteuid
+    if n == 105 { return 176; }   # getgid
+    if n == 106 { return 177; }   # getegid
+    if n == 257 { return 56;  }   # openat（x86 号直译，asm-generic openat 就是 56）
     if n == 22  { FS_ATTAIL = 1; return 59;  }   # pipe → pipe2（多 flags=0）
     if n == 33  { FS_ATTAIL = 1; return 24;  }   # dup2 → dup3（多 flags=0）
     if n == 43  { FS_ATTAIL = 1; return 242; }   # accept → accept4（多 flags=0）
