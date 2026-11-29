@@ -133,6 +133,7 @@ var TU_M: i64 = 0;
 var TU_PAD: i64 = 0;
 var TU_MODE: i64 = 0;
 var TU_TYPE: i64 = 0;
+var TU_SKIPX: i64 = 0;
 
 fn tar_unpack(path: i64) -> i64 {
     TU_FD = fopen(path, 0, 0);
@@ -143,37 +144,49 @@ fn tar_unpack(path: i64) -> i64 {
         if TU_N < 512 { break; }
         if load8(&TU_HDR) == 0 { break; }
         TU_SZ = oct_read(&TU_HDR, 124, 12);
-        TU_TYPE = load8(&TU_HDR + 156);      # typeflag：'0'/'\0'=文件 '5'=目录
-        TU_MODE = oct_read(&TU_HDR, 100, 8); # "0000644\0"
-        if TU_TYPE == 53 {                   # '5' 目录
-            syscall(83, &TU_HDR, 493, 0, 0, 0, 0);   # mkdir（mo2x → mkdirat）
+        TU_TYPE = load8(&TU_HDR + 156);      # '0'/'\0'=文件 '5'=目录 'x'=pax扩展
+        TU_MODE = oct_read(&TU_HDR, 100, 8);
+        TU_SKIPX = 0;
+        if TU_TYPE == 120 { TU_SKIPX = 1; }  # 'x' PaxHeaders：跳过不落盘
+        if TU_TYPE == 103 { TU_SKIPX = 1; }  # 'g'
+        if TU_TYPE == 76 { TU_SKIPX = 1; }   # 'L' 长名
+        if TU_TYPE == 75 { TU_SKIPX = 1; }   # 'K' 长链接名
+        if TU_TYPE == 53 {
+            if TU_SKIPX == 0 { syscall(83, &TU_HDR, 493, 0, 0, 0, 0); }
         } else {
-            # mode：低 3 位八进制（7=755 之类）→ fopen mode 传 420(644) 或 493(755)
-            let fmode: i64 = 420;
-            if (TU_MODE & 17) != 0 { fmode = 493; }   # 位 0x11 = 用户/组执行位粗判
-            TU_OFD = fopen(&TU_HDR, 577, fmode);
-            if TU_OFD >= 0 {
-                TU_REMAIN = TU_SZ;
-                while TU_REMAIN > 0 {
-                    TU_CHUNK = 65536;
-                    if TU_REMAIN < TU_CHUNK { TU_CHUNK = TU_REMAIN; }
-                    TU_M = fread(TU_FD, &gz_buf, TU_CHUNK);
-                    if TU_M <= 0 { break; }
-                    fwrite(TU_OFD, &gz_buf, TU_M);
-                    TU_REMAIN = TU_REMAIN - TU_M;
+            if TU_SKIPX == 0 {
+                let fmode: i64 = 420;
+                if (TU_MODE & 17) != 0 { fmode = 493; }
+                TU_OFD = fopen(&TU_HDR, 577, fmode);
+                if TU_OFD >= 0 {
+                    TU_REMAIN = TU_SZ;
+                    while TU_REMAIN > 0 {
+                        TU_CHUNK = 65536;
+                        if TU_REMAIN < TU_CHUNK { TU_CHUNK = TU_REMAIN; }
+                        TU_M = fread(TU_FD, &gz_buf, TU_CHUNK);
+                        if TU_M <= 0 { break; }
+                        fwrite(TU_OFD, &gz_buf, TU_M);
+                        TU_REMAIN = TU_REMAIN - TU_M;
+                    }
+                    fclose(TU_OFD);
                 }
-                fclose(TU_OFD);
             }
         }
-        TU_PAD = (512 - (TU_SZ & 511)) & 511;
-        if TU_PAD > 0 { fread(TU_FD, &gz_buf, TU_PAD); }
+        # SKIPX 条目（pax/长名头）数据未读，需跳过 数据+补齐；普通条目数据已读完只跳补齐
+        if TU_SKIPX == 1 { TU_PAD = TU_SZ + ((512 - (TU_SZ & 511)) & 511); }
+        else { TU_PAD = (512 - (TU_SZ & 511)) & 511; }
+        while TU_PAD > 0 {
+            TU_CHUNK = 65536;
+            if TU_PAD < TU_CHUNK { TU_CHUNK = TU_PAD; }
+            fread(TU_FD, &gz_buf, TU_CHUNK);
+            TU_PAD = TU_PAD - TU_CHUNK;
+        }
         TU_CNT = TU_CNT + 1;
     }
     fclose(TU_FD);
     return TU_CNT;
 }
 
-# 列出 tar 内容（打印名字与大小），返回条目数
 fn tar_list(path: i64) -> i64 {
     let fd: i64 = fopen(path, 0, 0);
     if fd < 0 { return -1; }
@@ -216,8 +229,9 @@ fn gzip_file(src: i64, dst: i64) -> i64 {
 
 # 解 gzip（只支持 stored 模式的数据块）
 # ---------- v1.241 fixed-Huffman inflate ----------
-var GZ_DAT: [65536] byte = 0;
-var GZ_OUT: [131072] byte = 0;
+var GZ_DAT: [8388608] byte;
+var GZ_OUT: [4194304] byte;
+var GZ_WN: i64 = 4194304;
 var GZ_POS: i64 = 0;
 var GZ_BIT: i64 = 0;
 var GZ_OLEN: i64 = 0;
@@ -388,6 +402,7 @@ fn gz_canon(lens: ptr, n: i64) -> i64 {
     i = 0;
     while i < n {
         GZ_L = load64(lens + i * 8);
+        if GZ_L > 15 { return 0 - 1; }
         if GZ_L > 0 { GZ_HCNT[GZ_L] = GZ_HCNT[GZ_L] + 1; }
         i = i + 1;
     }
@@ -444,16 +459,16 @@ fn gz_read_codes() -> i64 {
         GZ_SYM2 = gz_canon(&GZ_CLLEN, 19);
         if GZ_SYM2 < 0 { return 0 - 1; }
         if GZ_SYM2 < 16 {
-            store8(&GZ_OUT + idx, GZ_SYM2);
+            store8(&GZ_DAT + 8388608 - 4096 + idx, GZ_SYM2);
             idx = idx + 1;
         } else {
             if GZ_SYM2 == 16 {
                 if idx == 0 { return 0 - 1; }
-                GZ_L = load8(&GZ_OUT + idx - 1);
+                GZ_L = load8(&GZ_DAT + 8388608 - 4096 + idx - 1);
                 GZ_I2 = 3 + gz_bits(2);
                 GZ_TB2 = 0;
                 while GZ_TB2 < GZ_I2 {
-                    store8(&GZ_OUT + idx, GZ_L);
+                    store8(&GZ_DAT + 8388608 - 4096 + idx, GZ_L);
                     idx = idx + 1;
                     GZ_TB2 = GZ_TB2 + 1;
                 }
@@ -462,7 +477,7 @@ fn gz_read_codes() -> i64 {
                     GZ_I2 = 3 + gz_bits(3);
                     GZ_TB2 = 0;
                     while GZ_TB2 < GZ_I2 {
-                        store8(&GZ_OUT + idx, 0);
+                        store8(&GZ_DAT + 8388608 - 4096 + idx, 0);
                         idx = idx + 1;
                         GZ_TB2 = GZ_TB2 + 1;
                     }
@@ -470,7 +485,7 @@ fn gz_read_codes() -> i64 {
                     GZ_I2 = 11 + gz_bits(7);
                     GZ_TB2 = 0;
                     while GZ_TB2 < GZ_I2 {
-                        store8(&GZ_OUT + idx, 0);
+                        store8(&GZ_DAT + 8388608 - 4096 + idx, 0);
                         idx = idx + 1;
                         GZ_TB2 = GZ_TB2 + 1;
                     }
@@ -480,9 +495,14 @@ fn gz_read_codes() -> i64 {
     }
     # 拆:LLEN = GZ_OUT[0..hlit), DLEN = GZ_OUT[hlit..hlit+hdist)
     i = 0;
-    while i < hlit { GZ_LLEN[i] = load8(&GZ_OUT + i); i = i + 1; }
+    while i < hlit { GZ_LLEN[i] = load8(&GZ_DAT + 8388608 - 4096 + i); i = i + 1; }
     i = 0;
-    while i < hdist { GZ_DLEN[i] = load8(&GZ_OUT + hlit + i); i = i + 1; }
+    while i < hdist { GZ_DLEN[i] = load8(&GZ_DAT + 8388608 - 4096 + hlit + i); i = i + 1; }
+    # 陈旧尾巴清零（hlit<288 / hdist<30 时残留上一块码长会污染 canon）
+    i = hlit;
+    while i < 288 { GZ_LLEN[i] = 0; i = i + 1; }
+    i = hdist;
+    while i < 30 { GZ_DLEN[i] = 0; i = i + 1; }
     return 0;
 }
 
@@ -493,6 +513,12 @@ var GZ_XL: i64 = 0;
 var GZ_DI: i64 = 0;
 var GZ_OUTFD: i64 = 0;
 var GZ_BF: i64 = 0;
+var GZ_EOB: i64 = 0;
+var GZ_MLEN: i64 = 0;
+var GZ_ONLY: i64 = 0;
+var GZ_TGT: i64 = 1073741823;
+var GZ_MIDX: i64 = 0;
+var GZ_DISC: i64 = 0;
 var GZ_BT: i64 = 0;
 var GZ_LN: i64 = 0;
 var GZ_FI: i64 = 0;
@@ -729,41 +755,90 @@ fn gzip_write(src: i64, dst: i64) -> i64 {
     return 0;
 }
 
+# 窗口流式落盘：保留末 32KB（LZ77 最大回引距离），其余写盘后前移
+fn gz_flush_win() -> i64 {
+    let keep: i64 = 32768;
+    fwrite(GZ_OUTFD, GZ_OUT, GZ_OLEN - keep);
+    let i: i64 = 0;
+    while i < keep {
+        GZ_OUT[i] = GZ_OUT[GZ_OLEN - keep + i];
+        i = i + 1;
+    }
+    GZ_OLEN = keep;
+    return 0;
+}
+
 fn gunzip_file(src: i64, dst: i64) -> i64 {
-    GZ_RN = read_file(src, &gz_buf, 65536);
+    # 整文件读入（循环读满，支持大文件；多 gzip 成员依次解压）
+    let gfd: i64 = fopen(src, 0, 0);
+    if gfd < 0 { return -1; }
+    GZ_RN = 0;
+    while 1 == 1 {
+        let m: i64 = fread(gfd, &GZ_DAT + GZ_RN, 1048576);
+        if m <= 0 { break; }
+        GZ_RN = GZ_RN + m;
+        if GZ_RN > 8388608 - 65536 { fclose(gfd); return -9; }
+    }
+    fclose(gfd);
     if GZ_RN < 18 { return -1; }
-    if load8(&gz_buf) != 31 { return -2; }
-    if load8(&gz_buf + 1) != 139 { return -2; }
-    # 复制进全局 inflate 输入（跳过 10 字节 gzip 头；FLG.FEXTRA/FNAME 可能在,
-    # 简化:检查 FLG 低 3 位,有 FEXTRA/FNAME/FHCRC 则跳过 FNAME 的 \0 结尾）
-    GZ_FLG = load8(&gz_buf + 3);
-    GZ_P = 10;
-    if (GZ_FLG & 4) != 0 {
-        GZ_XL = load8(&gz_buf + GZ_P) + load8(&gz_buf + GZ_P + 1) * 256;
-        GZ_P = GZ_P + 2 + GZ_XL;
-    }
-    if (GZ_FLG & 8) != 0 {
-        while load8(&gz_buf + GZ_P) != 0 { GZ_P = GZ_P + 1; }
-        GZ_P = GZ_P + 1;
-    }
-    if (GZ_FLG & 16) != 0 {
-        while load8(&gz_buf + GZ_P) != 0 { GZ_P = GZ_P + 1; }
-        GZ_P = GZ_P + 1;
-    }
-    if (GZ_FLG & 2) != 0 { GZ_P = GZ_P + 2; }
-    gz_setup();
-    GZ_POS = GZ_P; GZ_BIT = 0; GZ_OLEN = 0;
-    # 读入数据段（n-8 尾:8= crc32+isize;够用即可,inflate 按 EOB 停）
-    GZ_DI = 0;
-    while GZ_DI < GZ_RN {
-        GZ_DAT[GZ_DI] = load8(&gz_buf + GZ_DI);
-        GZ_DI = GZ_DI + 1;
-    }
-    GZ_N = GZ_RN;
+    if load8(&GZ_DAT) != 31 { return -2; }
+    if load8(&GZ_DAT + 1) != 139 { return -2; }
     GZ_OUTFD = fopen(dst, 577, 420);
     if GZ_OUTFD < 0 { return -3; }
-    GZ_BF = 0;
-    while GZ_BF == 0 {
+    GZ_POS = 0;
+    GZ_OLEN = 0;
+    GZ_MIDX = 0;
+    while 1 == 1 {
+        if GZ_POS + 18 > GZ_RN { break; }
+        if load8(&GZ_DAT + GZ_POS) != 31 { break; }
+        if load8(&GZ_DAT + GZ_POS + 1) != 139 { break; }
+        if GZ_ONLY == 1 && GZ_MIDX > GZ_TGT { break; }
+        GZ_FLG = load8(&GZ_DAT + GZ_POS + 3);
+        GZ_P = GZ_POS + 10;
+        if (GZ_FLG & 4) != 0 {
+            GZ_XL = load8(&GZ_DAT + GZ_P) + load8(&GZ_DAT + GZ_P + 1) * 256;
+            GZ_P = GZ_P + 2 + GZ_XL;
+        }
+        if (GZ_FLG & 8) != 0 {
+            while load8(&GZ_DAT + GZ_P) != 0 { GZ_P = GZ_P + 1; }
+            GZ_P = GZ_P + 1;
+        }
+        if (GZ_FLG & 16) != 0 {
+            while load8(&GZ_DAT + GZ_P) != 0 { GZ_P = GZ_P + 1; }
+            GZ_P = GZ_P + 1;
+        }
+        if (GZ_FLG & 2) != 0 { GZ_P = GZ_P + 2; }
+        if GZ_ONLY == 1 {
+            if GZ_MIDX == GZ_TGT { GZ_DISC = 0; GZ_OLEN = 0; } else { GZ_DISC = 1; }
+        } else { GZ_DISC = 0; }
+        gz_setup();
+        GZ_POS = GZ_P; GZ_BIT = 0;
+        GZ_BF = 0;
+        GZ_EOB = 0;
+        GZ_MLEN = 0;
+    while 1 == 1 {
+        if GZ_EOB == 1 {
+            # EOB 是块级：只有"对齐后 4 字节==ISIZE(成员输出数 mod 2^32)"才是成员尾。
+            # 非末块不字节对齐（gzip 块位对齐），试探失败必须回滚位状态。
+            let spos: i64 = GZ_POS;
+            let sbit: i64 = GZ_BIT;
+            if GZ_BIT != 0 { GZ_BIT = 0; GZ_POS = GZ_POS + 1; }
+            let isz: i64 = load8(&GZ_DAT + GZ_POS + 4) + load8(&GZ_DAT + GZ_POS + 5) * 256 + load8(&GZ_DAT + GZ_POS + 6) * 65536 + load8(&GZ_DAT + GZ_POS + 7) * 16777216;
+            let isz32: i64 = isz - (isz / 4294967296) * 4294967296;
+            let ml32: i64 = GZ_MLEN - (GZ_MLEN / 4294967296) * 4294967296;
+            if GZ_POS + 8 <= GZ_RN && isz32 == ml32 {
+                # 成员尾确认：trailer 已消费，不回滚；继续下一个成员
+                GZ_POS = GZ_POS + 8;
+                GZ_MIDX = GZ_MIDX + 1;
+                # 成员尾跳出块循环；成员循环负责下一个成员的头部解析
+                break;
+            } else {
+                # 非成员尾（中间块 EOB）：回滚位状态继续当前成员
+                GZ_POS = spos;
+                GZ_BIT = sbit;
+            }
+            GZ_EOB = 0;
+        }
         GZ_BF = gz_bits(1);
         GZ_BT = gz_bits(2);
         if GZ_BT == 0 {
@@ -772,14 +847,18 @@ fn gunzip_file(src: i64, dst: i64) -> i64 {
             GZ_POS = GZ_POS + 4;
             GZ_I2 = 0;
             while GZ_I2 < GZ_LN {
-                GZ_OUT[GZ_OLEN] = load8(&GZ_DAT + GZ_POS);
-                GZ_OLEN = GZ_OLEN + 1;
+                if GZ_DISC == 0 {
+                    GZ_OUT[GZ_OLEN] = load8(&GZ_DAT + GZ_POS);
+                    GZ_OLEN = GZ_OLEN + 1;
+                    if GZ_OLEN > GZ_WN - 4096 { gz_flush_win(); }
+                }
+                GZ_MLEN = GZ_MLEN + 1;
                 GZ_POS = GZ_POS + 1;
                 GZ_I2 = GZ_I2 + 1;
             }
         } else {
             if GZ_BT == 2 {
-                if gz_read_codes() != 0 { fclose(GZ_OUTFD); return -8; }
+            if gz_read_codes() != 0 { fclose(GZ_OUTFD); return -8; }
             } else {
                 if GZ_BT != 1 { fclose(GZ_OUTFD); return -4; }
                 GZ_FI = 0;
@@ -797,21 +876,30 @@ fn gunzip_file(src: i64, dst: i64) -> i64 {
             GZ_SYM = gz_canon(&GZ_LLEN, 288);
             while GZ_SYM >= 0 {
                 if GZ_SYM < 256 {
-                    GZ_OUT[GZ_OLEN] = GZ_SYM;
-                    GZ_OLEN = GZ_OLEN + 1;
+                    if GZ_DISC == 0 {
+                        GZ_OUT[GZ_OLEN] = GZ_SYM;
+                        GZ_OLEN = GZ_OLEN + 1;
+                        if GZ_OLEN > GZ_WN - 4096 { gz_flush_win(); }
+                    }
+                    GZ_MLEN = GZ_MLEN + 1;
                 } else {
-                    if GZ_SYM == 256 { GZ_SYM = 0 - 2; break; }
+                    if GZ_SYM == 256 { GZ_SYM = 0 - 2; GZ_EOB = 1; break; }
                     GZ_LI = GZ_SYM - 257;
                     if GZ_LI > 28 { fclose(GZ_OUTFD); return -5; }
                     GZ_LN2 = GZ_LBASE[GZ_LI] + gz_bits(GZ_LEXTRA[GZ_LI]);
                     if GZ_SYM == 285 { GZ_LN2 = 258; }
                     GZ_DC = gz_canon(&GZ_DLEN, 30);
                     if GZ_DC < 0 { fclose(GZ_OUTFD); return -6; }
+                    if GZ_DC > 29 { fclose(GZ_OUTFD); return -6; }
                     GZ_DIST = GZ_DBASE[GZ_DC] + gz_bits(GZ_DEXTRA[GZ_DC]);
                     GZ_I3 = 0;
                     while GZ_I3 < GZ_LN2 {
-                        GZ_OUT[GZ_OLEN] = load8(&GZ_OUT + GZ_OLEN - GZ_DIST);
-                        GZ_OLEN = GZ_OLEN + 1;
+                        if GZ_DISC == 0 {
+                            GZ_OUT[GZ_OLEN] = load8(&GZ_OUT + GZ_OLEN - GZ_DIST);
+                            GZ_OLEN = GZ_OLEN + 1;
+                            if GZ_OLEN > GZ_WN - 4096 { gz_flush_win(); }
+                        }
+                        GZ_MLEN = GZ_MLEN + 1;
                         GZ_I3 = GZ_I3 + 1;
                     }
                 }
@@ -820,6 +908,7 @@ fn gunzip_file(src: i64, dst: i64) -> i64 {
             }
             if GZ_SYM == 0 - 1 { fclose(GZ_OUTFD); return -7; }
         }
+    }
     }
     fwrite(GZ_OUTFD, &GZ_OUT, GZ_OLEN);
     fclose(GZ_OUTFD);
