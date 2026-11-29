@@ -125,6 +125,53 @@ fn try_glob(n: i64) -> i64 {
     return n;
 }
 
+# 执行一段命令（分号切分后的一段）：原主循环处理体
+fn run_line(seg: i64) -> i64 {
+    let n: i64 = sh_split(seg, &TOKS);
+    if n == 0 { return 0; }
+    let i: i64 = 0;
+
+        # 管道：只看一层 a | b
+        let p: i64 = 0 - 1;
+        i = 0;
+        while i < n {
+            if streq(TOKS[i], "|") == 1 { p = i; }
+            i = i + 1;
+        }
+        if p > 0 {
+            store64(&TOKS + p * 8, 0);
+            let b: i64 = &TOKS;
+            let a2: i64 = &TOKS + (p + 1) * 8;
+            LAST = sh_pipe_exec(b, a2);
+            print(SH_OUT);
+            return 0;
+        }
+
+        # 重定向：> 与 >>
+        let red: i64 = 0 - 1;
+        let app: i64 = 0;
+        i = 0;
+        while i < n {
+            if streq(TOKS[i], ">") == 1 { red = i; app = 0; }
+            if streq(TOKS[i], ">>") == 1 { red = i; app = 1; }
+            i = i + 1;
+        }
+        if red >= 0 {
+            let path: i64 = TOKS[red + 1];
+            store64(&TOKS + red * 8, 0);
+            LAST = sh_redirect_out(&TOKS, path, app);
+            return 0;
+        }
+
+        if builtin(n) == 1 { return 0; }
+
+        n = try_glob(n);
+        LAST = sh_run(&TOKS);
+        if LAST == 127 { print("mosh: command not found\n"); }
+        else { if LAST == 126 { print("mosh: cannot exec\n"); } }
+    return 0;
+}
+
 fn main() -> i64 {
     # 必须先 heap_init()：str_dup / dir_list 走的都是 mem.mo 的 bump 分配器，
     # 而 hp 初值是 0 —— 不初始化就 alloc 会返回地址 0，一写就段错误。
@@ -157,47 +204,25 @@ fn main() -> i64 {
         }
         store8(&LINE + i, 0);
 
-        let n: i64 = sh_split(&LINE, &TOKS);
-        if n == 0 { continue; }
-
-        # 管道：只看一层 a | b
-        let p: i64 = 0 - 1;
-        i = 0;
-        while i < n {
-            if streq(TOKS[i], "|") == 1 { p = i; }
-            i = i + 1;
+        # 分号连接：逐段执行（引号内的 ';' 不切分）
+        let seg: i64 = &LINE;
+        let si: i64 = 0;
+        let inq: i64 = 0;
+        while 1 == 1 {
+            let ch: i64 = load8(&LINE + si);
+            if ch == 34 { if inq == 0 { inq = 1; } else { inq = 0; } }
+            if ch == 39 { if inq == 0 { inq = 2; } else { inq = 0; } }
+            if (ch == 59) && (inq == 0) {
+                store8(&LINE + si, 0);
+                if load8(seg) != 0 { run_line(seg); }
+                seg = &LINE + si + 1;
+            }
+            if ch == 0 {
+                if load8(seg) != 0 { run_line(seg); }
+                break;
+            }
+            si = si + 1;
         }
-        if p > 0 {
-            store64(&TOKS + p * 8, 0);
-            let b: i64 = &TOKS;
-            let a2: i64 = &TOKS + (p + 1) * 8;
-            LAST = sh_pipe_exec(b, a2);
-            print(SH_OUT);
-            continue;
-        }
-
-        # 重定向：> 与 >>
-        let red: i64 = 0 - 1;
-        let app: i64 = 0;
-        i = 0;
-        while i < n {
-            if streq(TOKS[i], ">") == 1 { red = i; app = 0; }
-            if streq(TOKS[i], ">>") == 1 { red = i; app = 1; }
-            i = i + 1;
-        }
-        if red >= 0 {
-            let path: i64 = TOKS[red + 1];
-            store64(&TOKS + red * 8, 0);
-            LAST = sh_redirect_out(&TOKS, path, app);
-            continue;
-        }
-
-        if builtin(n) == 1 { continue; }
-
-        n = try_glob(n);
-        LAST = sh_run(&TOKS);
-        if LAST == 127 { print("mosh: command not found\n"); }
-        else { if LAST == 126 { print("mosh: cannot exec\n"); } }
     }
     return 0;
 }
