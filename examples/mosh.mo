@@ -126,6 +126,55 @@ fn try_glob(n: i64) -> i64 {
 }
 
 # 执行一段命令（分号切分后的一段）：原主循环处理体
+
+# && / || 连接（引号感知，短路语义）：在 ; 切段后、run_line 前做操作符级切分
+var AO_P: [64] i64 = 0;
+var AO_O: [64] i64 = 0;   # 0=&& 1=||
+fn run_andor(seg: i64) -> i64 {
+    let np: i64 = 0;
+    let op: i64 = 0;
+    let inq: i64 = 0;
+    let p: i64 = seg;
+    let i: i64 = 0;
+    AO_P[0] = seg;
+    while 1 == 1 {
+        let c: i64 = load8(p + i);
+        if c == 34 { if inq == 0 { inq = 1; } else { inq = 0; } }
+        if c == 39 { if inq == 0 { inq = 2; } else { inq = 0; } }
+        if (inq == 0) && (c == 38) && (load8(p + i + 1) == 38) {
+            store8(p + i, 0);
+            store8(p + i + 1, 0);
+            np = np + 1;
+            if np < 64 { AO_P[np] = p + i + 2; AO_O[np] = 0; }
+            i = i + 1;
+        } else {
+            if (inq == 0) && (c == 124) && (load8(p + i + 1) == 124) {
+                store8(p + i, 0);
+                store8(p + i + 1, 0);
+                np = np + 1;
+                if np < 64 { AO_P[np] = p + i + 2; AO_O[np] = 1; }
+                i = i + 1;
+            }
+        }
+        if c == 0 { break; }
+        i = i + 1;
+    }
+    # 执行：&& 需上一步成功；|| 需上一步失败；否则短路
+    let k: i64 = 0;
+    while k <= np {
+        if k > 0 {
+            if AO_O[k] == 0 {
+                if LAST != 0 { k = k + 1; while k <= np { if AO_O[k] == 1 { break; } k = k + 1; } continue; }
+            } else {
+                if LAST == 0 { k = k + 1; while k <= np { if AO_O[k] == 1 { break; } k = k + 1; } continue; }
+            }
+        }
+        if load8(AO_P[k]) != 0 { run_line(AO_P[k]); }
+        k = k + 1;
+    }
+    return LAST;
+}
+
 fn run_line(seg: i64) -> i64 {
     let n: i64 = sh_split(seg, &TOKS);
     if n == 0 { return 0; }
@@ -214,11 +263,11 @@ fn main() -> i64 {
             if ch == 39 { if inq == 0 { inq = 2; } else { inq = 0; } }
             if (ch == 59) && (inq == 0) {
                 store8(&LINE + si, 0);
-                if load8(seg) != 0 { run_line(seg); }
+                if load8(seg) != 0 { run_andor(seg); }
                 seg = &LINE + si + 1;
             }
             if ch == 0 {
-                if load8(seg) != 0 { run_line(seg); }
+                if load8(seg) != 0 { run_andor(seg); }
                 break;
             }
             si = si + 1;
