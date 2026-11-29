@@ -44,7 +44,7 @@ fn main() -> i64 {
     store8(PS_COMM + 2, 111);
     store8(PS_COMM + 3, 109);
     store8(PS_COMM + 4, 109);
-    emit("  PID\n");
+    emit("  PID  COMM\n");
     let fd: i64 = syscall(2, "/proc", 0, 0);
     if fd < 0 { emit("ps: no procfs\n"); return 1; }
     let buf: [32768] byte;
@@ -62,7 +62,6 @@ fn main() -> i64 {
                     emit("  ");
                     emit(np);
                     emit(" ");
-                    # TODO: /proc/<pid>/comm 读取——变量偏移多段拼接的 codegen 问题待查，先只列 PID
                     # '/proc/' 与 '/comm' 逐字节写入（str 字面量不能下标）
                     store8(PS_PB + 0, 47); store8(PS_PB + 1, 112); store8(PS_PB + 2, 114);
                     store8(PS_PB + 3, 111); store8(PS_PB + 4, 99); store8(PS_PB + 5, 47);
@@ -70,16 +69,12 @@ fn main() -> i64 {
                     let pj: i64 = 0;
                     while load8(np + pj) != 0 { store8(PS_PB + pi + pj, load8(np + pj)); pj = pj + 1; }
                     store8(PS_PB + pi + pj, 47);
-                    let pk: i64 = 0;
-                    while pk < 5 {
-                        # "/comm"
-                        if pk == 1 { store8(PS_PB + pi + pj + 1 + pk, 99); }
-                        if pk == 2 { store8(PS_PB + pi + pj + 1 + pk, 111); }
-                        if pk == 3 { store8(PS_PB + pi + pj + 1 + pk, 109); }
-                        if pk == 4 { store8(PS_PB + pi + pj + 1 + pk, 109); }
-                        pk = pk + 1;
+                    let ci: i64 = 1;
+                    while ci < 5 {
+                        store8(PS_PB + pi + pj + ci, load8(PS_COMM + ci));
+                        ci = ci + 1;
                     }
-                    store8(PS_PB + pi + pj + 6, 0);
+                    store8(PS_PB + pi + pj + 5, 0);
                     let cfd: i64 = syscall(257, -100, PS_PB, 0, 0);
                     if cfd >= 0 {
                         let cb: [256] byte;
