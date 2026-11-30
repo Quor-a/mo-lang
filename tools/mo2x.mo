@@ -1463,6 +1463,7 @@ fn emit_primary() -> i64 {
                 }
                 # newfstatat / faccessat 比 x86 的 stat / access 多一个尾部 flags
                 if FS_ATTAIL == 1 { outs(",(long)0"); }
+                if FS_ATTAIL == 3 { outs(",(long)256"); }    # AT_SYMLINK_NOFOLLOW = 0x100
                 if FS_ATTAIL == 2 { outs(",(long)0,(long)8"); }   # epoll_pwait 的 sigsetsize=8
                 # mo_syscall 固定 7 个形参（n,a,b,c,d,e,f）⟹ 实参位只有 6 个。
                 # C 要求实参给满，缺的必须补 0 —— 否则 zigcc 直接报
@@ -1471,7 +1472,9 @@ fn emit_primary() -> i64 {
                 # ATINS==3 只插 1 个 dfd（在第 1 参后），计数按 1
                 let atins_c: i64 = FS_ATINS;
                 if atins_c == 3 { atins_c = 1; }
-                let tot: i64 = na + atins_c + FS_ATTAIL;
+                let tail_c: i64 = FS_ATTAIL;
+                if tail_c == 3 { tail_c = 1; }   # lstat: 只补 1 个 flags 实参(4096)
+                let tot: i64 = na + atins_c + tail_c;
                 if tot > 6 {
                     return err("syscall 实参过多：适配 *at 版本后超出 mo_syscall 的 7 个形参");
                 }
@@ -8341,6 +8344,7 @@ fn fs_sysno_generic(n: i64) -> i64 {
     if n == 84  { FS_ATINS = 1; return 35;  }   # rmdir  → unlinkat
     # ---- *at 版本：多一个 dfd 首参 + 一个 flags 尾参 ----
     if n == 4   { FS_ATINS = 1; FS_ATTAIL = 1; return 79; }  # stat   → newfstatat
+    if n == 6   { FS_ATINS = 1; FS_ATTAIL = 3; return 79; }  # lstat  → newfstatat + AT_SYMLINK_NOFOLLOW
     if n == 21  { FS_ATINS = 1; FS_ATTAIL = 1; return 48; }  # access → faccessat
     # x86-64 号 → asm-generic(ARM64/RISC-V 通用) 号完整对照表。
     # 逐条用 /usr/aarch64-linux-gnu/include/asm-generic/unistd.h 核对过。
