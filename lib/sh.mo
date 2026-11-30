@@ -150,7 +150,7 @@ fn sh_which(name: i64) -> i64 {
         if load8(SH_BIN) == 0 { return str_dup(name); }
         return str_dup(name);
     }
-    if load8(&SH_PATH) == 0 { strcpy(&SH_PATH, "/usr/local/bin:/usr/bin:/bin"); }
+    if load8(&SH_PATH) == 0 { strcpy(&SH_PATH, "/opt/motoko/bin:/usr/local/bin:/usr/bin:/bin"); }
     let p: i64 = &SH_PATH;
     let i: i64 = 0;
     let start: i64 = 0;
@@ -443,6 +443,30 @@ fn sh_redirect_out(argv: i64, path: i64, append: i64) -> i64 {
 }
 
 # 读取整个文件到 SH_OUT（供 shell 的 < 使用）
+# stdout/stderr 组合重定向执行（outp/errp 为 0 表示该流不重定向）
+fn sh_redirect2(argv: i64, outp: i64, outapp: i64, errp: i64, errapp: i64) -> i64 {
+    let of: i64 = 577;                # O_WRONLY|O_CREAT|O_TRUNC
+    if outapp == 1 { of = 1089; }
+    let ef: i64 = 577;
+    if errapp == 1 { ef = 1089; }
+    let pid: i64 = sh_fork();
+    if pid == 0 {
+        if outp != 0 {
+            let fd1: i64 = syscall(2, outp, of, 420, 0, 0);
+            if fd1 < 0 { print("mo: cannot open for writing\n"); sh_exit(1); }
+            sh_dup2(fd1, 1); sh_close(fd1);
+        }
+        if errp != 0 {
+            let fd2: i64 = syscall(2, errp, ef, 420, 0, 0);
+            if fd2 < 0 { print("mo: cannot open for writing\n"); sh_exit(1); }
+            sh_dup2(fd2, 2); sh_close(fd2);
+        }
+        sh_execvp(argv);
+        sh_exit(127);
+    }
+    return sh_wait(pid);
+}
+
 fn sh_slurp(path: i64) -> i64 {
     let fd: i64 = syscall(2, path, 0, 0, 0, 0);
     if fd < 0 { err_set(E_FOUND, "cannot open", "sh_slurp"); return 0 - 1; }
