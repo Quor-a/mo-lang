@@ -8384,7 +8384,10 @@ fn fs_sysno_generic(n: i64) -> i64 {
     if n == 79  { return 17;  }   # getcwd
     if n == 80  { return 49;  }   # chdir
     if n == 78  { return 61;  }   # getdents（x86 78 老 getdents；库多写 217）
-    if n == 89  { return 96;  }   # set_tid_address
+    # readlink —— x86-64 有独立 readlink(89)；asm-generic 没有（新架构只有
+    # readlinkat）→ 换号 + 插 dfd（AT_FDCWD=-100），与 open→openat 同款适配。
+    if n == 89  { FS_ATINS = 1; return 78;  }   # readlink → readlinkat
+    if n == 162 { return 81;  }   # sync（x86 162；asm-generic 81，参数形态一致）
     if n == 96  { return 169; }   # gettimeofday
     if n == 82  { FS_ATINS = 2; return 38;  }   # rename → renameat(-100,old,-100,new)
     if n == 86  { FS_ATINS = 2; FS_ATTAIL = 1; return 36; }   # link → linkat(-100,old,-100,new,0)
