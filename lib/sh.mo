@@ -83,6 +83,8 @@ fn sh_getcwd() -> i64 {
 # sh_setenv 只做"追加或替换"，够 shell 用。
 var SH_ENV: [64] i64 = 0;
 var SH_NENV: i64 = 0;
+var SH_QUOT: [64] i64 = 0;   # 每 token 是否含引号（含引号不做通配展开）
+var SH_QFLAG: i64 = 0;
 
 fn sh_envp() -> i64 { return &SH_ENV; }
 
@@ -96,6 +98,32 @@ fn sh_setenv(kv: i64) -> i64 {
         let d: i64 = str_dup(kv);
         store64(&SH_ENV + SH_NENV * 8, d);
         SH_NENV = SH_NENV + 1;
+    }
+    return 0;
+}
+
+# token 引号标记访问器（moc 全局不跨文件导出，经函数取）
+fn sh_quot(i: i64) -> i64 {
+    if i < 0 || i >= 64 { return 0; }
+    return SH_QUOT[i];
+}
+
+# 读环境变量值（"NAME=..." 表前缀匹配），未找到返回 0
+fn sh_getenv(name: i64) -> i64 {
+    let nl: i64 = strlen(name);
+    let i: i64 = 0;
+    while i < SH_NENV {
+        let kv: i64 = SH_ENV[i];
+        let same: i64 = 1;
+        let k: i64 = 0;
+        while k < nl {
+            if load8(kv + k) != load8(name + k) { same = 0; }
+            k = k + 1;
+        }
+        if same == 1 {
+            if load8(kv + nl) == 61 { return kv + nl + 1; }
+        }
+        i = i + 1;
     }
     return 0;
 }
@@ -171,6 +199,10 @@ fn sh_split(line: i64, toks: i64) -> i64 {
     let n: i64 = 0;
     let i: i64 = 0;
     let buf: [1024] byte = 0;
+    # 引号标记（全局：局部变量会被 str_dup 嵌套调用破坏）
+    SH_QFLAG = 0;
+    let k: i64 = 0;
+    while k < 64 { store64(&SH_QUOT + k * 8, 0); k = k + 1; }
     while load8(line + i) != 0 {
         let c: i64 = load8(line + i);
         if c == 32 { i = i + 1; }
@@ -183,6 +215,7 @@ fn sh_split(line: i64, toks: i64) -> i64 {
                     if d == 32 { break; }
                     if d == 9 { break; }
                     if d == 34 {                      # 双引号
+                        SH_QFLAG = 1;
                         i = i + 1;
                         while load8(line + i) != 34 {
                             if load8(line + i) == 0 { break; }
@@ -193,6 +226,7 @@ fn sh_split(line: i64, toks: i64) -> i64 {
                         i = i + 1;
                     } else {
                         if d == 39 {                  # 单引号
+                            SH_QFLAG = 1;
                             i = i + 1;
                             while load8(line + i) != 39 {
                                 if load8(line + i) == 0 { break; }
@@ -219,6 +253,8 @@ fn sh_split(line: i64, toks: i64) -> i64 {
                 if n < 63 {
                     let d2: i64 = str_dup(&buf);
                     store64(toks + n * 8, d2);
+                    store64(&SH_QUOT + n * 8, SH_QFLAG);
+                    SH_QFLAG = 0;
                     n = n + 1;
                 }
             }
@@ -359,6 +395,18 @@ fn sh_pipe_exec(a: i64, b: i64) -> i64 {
     let ra: i64 = sh_wait(p1);
     let rb: i64 = sh_wait(p2);
     return rb;
+}
+
+# 带指定 in/out fd 执行一条命令（fd<0 表示不重定向）
+fn sh_run_fds(argv: i64, infd: i64, outfd: i64) -> i64 {
+    let p: i64 = sh_fork();
+    if p == 0 {
+        if infd >= 0 { sh_dup2(infd, 0); sh_close(infd); }
+        if outfd >= 0 { sh_dup2(outfd, 1); sh_close(outfd); }
+        sh_execvp(argv);
+        sh_exit(127);
+    }
+    return sh_wait(p);
 }
 
 # 前台执行一条命令（不捕获，直接输出到终端）。返回退出码。
