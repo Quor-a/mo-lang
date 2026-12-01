@@ -8393,6 +8393,7 @@ fn fs_sysno_generic(n: i64) -> i64 {
     if n == 89  { FS_ATINS = 1; return 78;  }   # readlink → readlinkat
     if n == 162 { return 81;  }   # sync（x86 162；asm-generic 81，参数形态一致）
     if n == 96  { return 169; }   # gettimeofday
+    if n == 164 { return 164; }   # settimeofday（asm-generic 同号）
     if n == 82  { FS_ATINS = 2; return 38;  }   # rename → renameat(-100,old,-100,new)
     if n == 86  { FS_ATINS = 2; FS_ATTAIL = 1; return 36; }   # link → linkat(-100,old,-100,new,0)
     if n == 88  { FS_ATINS = 3; return 37;  }   # symlink → symlinkat(target,-100,linkpath)（dfd 在第 1 参之后）
