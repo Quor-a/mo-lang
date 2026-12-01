@@ -399,6 +399,11 @@ fn sh_pipe_exec(a: i64, b: i64) -> i64 {
 
 # 带指定 in/out fd 执行一条命令（fd<0 表示不重定向）
 fn sh_run_fds(argv: i64, infd: i64, outfd: i64) -> i64 {
+    # 内建 : / true / false（POSIX 空命令与真/假）
+    let bname: i64 = load64(argv);
+    if (load8(bname) == 58) && (load8(bname + 1) == 0) { return 0; }
+    if (load8(bname) == 116) && (load8(bname + 1) == 114) && (load8(bname + 2) == 117) && (load8(bname + 3) == 101) && (load8(bname + 4) == 0) { return 0; }
+    if (load8(bname) == 102) && (load8(bname + 1) == 97) && (load8(bname + 2) == 108) && (load8(bname + 3) == 115) && (load8(bname + 4) == 101) && (load8(bname + 5) == 0) { return 1; }
     let p: i64 = sh_fork();
     if p == 0 {
         if infd >= 0 { sh_dup2(infd, 0); sh_close(infd); }
@@ -411,6 +416,11 @@ fn sh_run_fds(argv: i64, infd: i64, outfd: i64) -> i64 {
 
 # 前台执行一条命令（不捕获，直接输出到终端）。返回退出码。
 fn sh_run(argv: i64) -> i64 {
+    # 内建 : / true / false
+    let bname2: i64 = load64(argv);
+    if (load8(bname2) == 58) && (load8(bname2 + 1) == 0) { return 0; }
+    if (load8(bname2) == 116) && (load8(bname2 + 1) == 114) && (load8(bname2 + 2) == 117) && (load8(bname2 + 3) == 101) && (load8(bname2 + 4) == 0) { return 0; }
+    if (load8(bname2) == 102) && (load8(bname2 + 1) == 97) && (load8(bname2 + 2) == 108) && (load8(bname2 + 3) == 115) && (load8(bname2 + 4) == 101) && (load8(bname2 + 5) == 0) { return 1; }
     let pid: i64 = sh_fork();
     if pid == 0 {
         sh_execvp(argv);
