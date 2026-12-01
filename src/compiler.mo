@@ -160,12 +160,6 @@ var O_GVP: i64 = 8100000;
 var O_GVA: i64 = 8200000;
 var O_GVN: i64 = 8300000;
 var O_SOF: i64 = 8300008;
-# ---- moc -so（直接 ET_DYN，零 ld）----
-# O_SOF 取值：0=静态可执行；1=-shared（ET_REL + .rela，交给 ld）；
-#             2=-so（直接 ET_DYN 共享库，rip 相对 disp 编译期算死，不需要任何重定位）。
-# gen_so 产物长度记在 DBG+O_SOL（end/strl/syml/hashl/dynsz/data_off 各 8 字节）。
-var O_SOL: i64 = 690000;
-var SO_TEXT: i64 = 240;      # .so 里 .text 文件偏移（ELF头 64 + 3×56 phdr = 232，对齐 240）
 
 # ---------------------------- 标量槽 ----------------------------
 var K_SRCLEN: i64 = 0;
@@ -1088,19 +1082,6 @@ fn dbg_fname(k: i64, path: i64) -> i64 {
 # 要得到 d32 = (data+off) - (指令+7)，故 A = off - 4。
 fn emit_gvar_addr(off: i64) -> i64 {
     spill_cache();
-    # -so 模式（O_SOF==2）：直接 ET_DYN，无 ld。数据与代码的 vaddr 距离
-    # 是编译期常量（LOAD1 p_vaddr=4194304、LOAD2 p_vaddr=0x10000000，
-    # 加载时整体平移、相对距离不变），disp32 直接算出，不需要任何重定位。
-    #   lea rax, [rip+d32] = 48 8d 05 <d32>（7 字节，d32 在指令第 3 字节）
-    #   next-rip = 4194304 + SO_TEXT + K_CLEN + 4（K_CLEN 是 d32 场的位置，rip 取其 +4）
-    if load64(DBG + O_SOF) == 2 {
-        ops3(0x48, 0x8d, 0x05);
-        # 🔴 实参必须先存局部：emit4 的实参在 ops3 之前就求值的话
-        #    K_CLEN 少 3（实参先求值坑），disp 全体偏 3，全局变量全错
-        let cl: i64 = gv(K_CLEN);
-        emit4((268435456 + off) - (4194304 + SO_TEXT + cl + 4));
-        return 0;
-    }
     let k: i64 = load64(DBG + O_GVN);
     if k >= 4096 { return die("too many global refs (limit 4096)"); }
     ops3(0x48, 0x8d, 0x05);
@@ -1119,13 +1100,6 @@ fn emit_gvar_addr(off: i64) -> i64 {
 #    于是 .so 里全局变量地址仍是编译期的绝对地址 —— 运行即错。
 fn emit_gvar_addr_r11(off: i64) -> i64 {
     spill_cache();
-    # -so 模式：同 emit_gvar_addr，r11 版本（ModRM 0x1d = RIP 相对）
-    if load64(DBG + O_SOF) == 2 {
-        ops3(0x4c, 0x8d, 0x1d);
-        let cl2: i64 = gv(K_CLEN);
-        emit4((268435456 + off) - (4194304 + SO_TEXT + cl2 + 4));
-        return 0;
-    }
     let k: i64 = load64(DBG + O_GVN);
     if k >= 4096 { return die("too many global refs (limit 4096)"); }
     # 🔴 ModRM 必须是 0x1d（mod=00, reg=011, rm=101 = RIP 相对）。
@@ -1141,7 +1115,7 @@ fn emit_gvar_addr_r11(off: i64) -> i64 {
 }
 
 fn g_movabs_rax(v: i64) -> i64 {
-    if load64(DBG + O_SOF) != 0 {
+    if load64(DBG + O_SOF) == 1 {
         if v >= 268435456 { return emit_gvar_addr(v - 268435456); }
     }
     if v < 0 {
@@ -1163,7 +1137,7 @@ fn g_movabs_rax(v: i64) -> i64 {
 }
 
 fn g_movabs_r11(v: i64) -> i64 {
-    if load64(DBG + O_SOF) != 0 {
+    if load64(DBG + O_SOF) == 1 {
         if v >= 268435456 { return emit_gvar_addr_r11(v - 268435456); }
     }
     ops2(0x49, 0xbb);
@@ -15608,7 +15582,7 @@ fn resolve_all() -> i64 {
 #  ELF64 输出
 # ==========================================================================
 var O_ELF:   i64 = 7471104;
-var O_ZERO:  i64 = 7471360;   # 原先 +176：-so 模式 ELF头+3 phdr 占 232 字节，挪到 +256
+var O_ZERO:  i64 = 7471280;
 var MAINPAT: i64 = 0;
 
 fn zero_elf() -> i64 {
@@ -16574,239 +16548,6 @@ fn gen_shdr(base: i64, sz: i64) -> i64 {
     return 0;
 }
 
-# ==========================================================================
-#  导出名快照 —— parse 结束时把全部符号名拷贝进 DBG。
-#  为什么必须快照：parse 尾声（未使用警告）名字还是好的，但
-#  gen_check_bounds / resolve_* / iface_patch_vtables 阶段会把
-#  O_NAMES 名字池当 scratch 冲掉 —— gen 阶段 name_at() 读出来全是
-#  最后一次 intern 的名字（gen_obj 的 -c 路径不受影响是因为它的
-#  导出名走 O_XS，在 parse 期间就收集完了）。
-#  布局（DBG+O_DBG+O_SNP 起）：
-#    +0      u64 导出条数
-#    +8      每条 16 字节：u64 sym 下标, u64 名字在名字区的偏移
-#    名字区  O_SNPSTR 起，NUL 结尾字符串连续存放
-# ==========================================================================
-var O_SNP:    i64 = 786432;    # 快照头（DBG+O_DBG+O_SNP）
-var O_SNPSTR: i64 = 802816;    # 名字区（DBG+O_DBG+O_SNPSTR），与 O_SNP 间 16KB 放条目表
-
-var O_BADNAME: i64 = 0;   # 指向 3 字节 "bad" 的指针（首次调用时在 DBG 里造）
-
-fn snapshot_exports() -> i64 {
-    let base: i64 = DBG + O_DBG + O_SNP;
-    if O_BADNAME == 0 {
-        let bp: i64 = DBG + O_DBG + O_SNPSTR + 114688;
-        store8(bp, 98); store8(bp+1, 97); store8(bp+2, 100); store8(bp+3, 0);
-        O_BADNAME = bp;
-    }
-    let sbase: i64 = DBG + O_DBG + O_SNPSTR;
-    let cnt: i64 = 0;
-    let w: i64 = 0;              # 名字区写指针
-    let i: i64 = 0;
-    while i < gv(K_NSYM) {
-        let kd: i64 = load64(heap + O_SK + i * 8);
-        if kd == 0 || kd == 2 {
-            if cnt >= 2048 { return die("too many exports for -so snapshot"); }
-            # 🔴 name_at 的参数是**符号下标**（内部自己查 O_SYN），不是
-            # intern 偏移 —— 传偏移等于再查一次 O_SYN[偏移]，出来的全是
-            # 无关符号的名字（此前 dynsym 名字全错的真正根因）。
-            let nmp: i64 = name_at(i);
-            let nm: i64 = nmp;
-            let j0: i64 = 0;
-            let noff: i64 = w;
-            # 🔴 不能把 load8() 直接嵌在 store8() 实参里（嵌套调用实参坑，
-    # 见 intern 同款写法的注释），先把字节读进局部再写。
-            let ch: i64 = load8(nm + j0);
-            while ch != 0 {
-                if w >= 114688 { return die("-so name snapshot overflow"); }
-                store8(sbase + w, ch);
-                w = w + 1;
-                j0 = j0 + 1;
-                ch = load8(nm + j0);
-            }
-            store8(sbase + w, 0);
-            w = w + 1;
-            store64(base + 8 + cnt * 16, i);
-            store64(base + 8 + cnt * 16 + 8, noff);
-            cnt = cnt + 1;
-        }
-        i = i + 1;
-    }
-    store64(base, cnt);
-    return 0;
-}
-
-# ==========================================================================
-#  moc -so：直接产出 ET_DYN 共享库（零 ld / 零 gcc / 零 C 工具链）
-#
-#  布局：ELF头(64) + 3 phdr(168) → .text@240 → 4096 对齐 → .data@0x10000000
-#        → dynstr → dynsym → SysV hash → .dynamic（全部在 RW LOAD 内）
-#  PIC：全局变量地址走 rip 相对 lea（emit_gvar_addr 的 O_SOF==2 分支），
-#  disp 编译期算死 —— 加载基址随机不影响相对距离，因此 .rela.dyn 为空、
-#  不需要 ld。dlopen/dlsym 走 .dynamic（DT_HASH/STRTAB/SYMTAB），
-#  无 section header 也合法（ld.so 只看 program header + dynamic）。
-#  如实限制：函数指针（movabs 代码地址）仍是绝对地址，被 slide 后无效；
-#  不支持 extern 符号导入（纯自包含库）；不支持 -g。
-# ==========================================================================
-fn load32(p: i64) -> i64 {
-    return load8(p) + load8(p + 1) * 256 + load8(p + 2) * 65536 + load8(p + 3) * 16777216;
-}
-
-# SysV ELF hash（dynsym 的 DT_HASH 用）
-fn elf_hash(s: i64) -> i64 {
-    let h: i64 = 0;
-    let i: i64 = 0;
-    while i < 256 {
-        let c: i64 = load8(s + i);
-        if c == 0 { return h; }
-        h = ((h << 4) + c) & 4294967295;
-        let g: i64 = h & 4026531840;
-        if g != 0 {
-            h = h ^ (g >> 24);
-            h = h & (4294967295 - g);
-        }
-        i = i + 1;
-    }
-    return h;
-}
-
-fn gen_so() -> i64 {
-    let n2: i64 = load64(DBG + O_DBG + O_SNP);   # 导出条数（parse 尾快照）
-    let sbase: i64 = DBG + O_DBG + O_SNPSTR;
-    # ---- 导出名 → dynstr（DBG+O_DBG+262144）----
-    sv(K_DBBASE, 262144);
-    sv(K_DBGLEN, 0);
-    db_u8(0);
-    let i: i64 = 0;
-    while i < n2 {
-        db_str(sbase + load64(DBG + O_DBG + O_SNP + 8 + i * 16 + 8));
-        i = i + 1;
-    }
-    let strl: i64 = gv(K_DBGLEN);
-    # ---- dynsym（DBG+0）：[0] null，[1..] 导出函数/全局变量 ----
-    sv(K_DBBASE, 0);
-    sv(K_DBGLEN, 0);
-    db_u32(0); db_u8(0); db_u8(0); db_u16(0); db_u64(0); db_u64(0);
-    let noff: i64 = 1;
-    let idx: i64 = 1;
-    let i2: i64 = 0;
-    while i2 < n2 {
-        let si2: i64 = load64(DBG + O_DBG + O_SNP + 8 + i2 * 16);
-        let kd2: i64 = sym_kind(si2);
-        # kind 0 函数：sym_addr = 4194304+176+off（静态布局），.so 里
-        # .text 从 240 起 → st_value = sym_addr + 64；
-        # kind 2 全局变量：sym_addr = 0x10000000+数据偏移 → st_value = addr
-        let stv: i64 = sym_addr(si2);
-        if kd2 == 0 { stv = stv + (SO_TEXT - 176); }
-        db_u32(noff);
-        db_u8(18);             # STB_GLOBAL(1) << 4 | STT_FUNC(2)
-        db_u8(0);
-        # 🔴 shndx 绝不能写 SHN_ABS：ld.so 对 SHN_ABS 不加 load bias，
-        #    库被 slide 后 dlsym 返回未重定位地址 → 段错误
-        #    （C 测试基址恰好为 0 时侥幸通过，python 下必崩）。
-        #    用节索引：1=.text（函数）、2=.data（变量）。
-        if kd2 == 0 { db_u16(1); } else { db_u16(2); }
-        db_u64(stv);
-        db_u64(0);
-        noff = noff + strlen(sbase + load64(DBG + O_DBG + O_SNP + 8 + i2 * 16 + 8)) + 1;
-        idx = idx + 1;
-        i2 = i2 + 1;
-    }
-    let syml: i64 = gv(K_DBGLEN);
-    let nsym: i64 = idx;
-    # ---- SysV hash（DBG+524288）：nbucket, nchain, bucket[], chain[] ----
-    sv(K_DBBASE, 524288);
-    sv(K_DBGLEN, 0);
-    let nb: i64 = nsym;
-    if nb < 1 { nb = 1; }
-    db_u32(nb);
-    db_u32(nsym);
-    let b0: i64 = 0;
-    while b0 < nb { db_u32(0); b0 = b0 + 1; }
-    let c0: i64 = 0;
-    while c0 < nsym { db_u32(0); c0 = c0 + 1; }
-    let hb: i64 = DBG + O_DBG + 524288 + 8;
-    let hc: i64 = hb + nb * 4;
-    let i3: i64 = 1;
-    while i3 < nsym {
-        # 符号 i3 的名字：从 dynsym 取 st_name（每项 24 字节，st_name 在 +0）
-        let sn: i64 = load32(DBG + O_DBG + i3 * 24);
-        let h: i64 = elf_hash(DBG + O_DBG + 262144 + sn) % nb;
-        let bl: i64 = load32(hb + h * 4);
-        if bl == 0 {
-            store32(hb + h * 4, i3);
-        } else {
-            let j: i64 = bl;
-            while load32(hc + j * 4) != 0 { j = load32(hc + j * 4); }
-            store32(hc + j * 4, i3);
-        }
-        i3 = i3 + 1;
-    }
-    let hashl: i64 = 8 + (nb + nsym) * 4;
-    # ---- 布局 ----
-    let c1: i64 = gv(K_CLEN);
-    let d1: i64 = gv(K_DLEN);
-    let data_off: i64 = (SO_TEXT + c1 + 4095) & -4096;
-    let str_off: i64 = data_off + d1;
-    let sym_off: i64 = (str_off + strl + 7) & -8;
-    let hash_off: i64 = (sym_off + syml + 7) & -8;
-    let dyn_off: i64 = (hash_off + hashl + 7) & -8;
-    let dynsz: i64 = 96;                     # 5 项 + DT_NULL，每项 16 字节
-    let end: i64 = dyn_off + dynsz;
-    # ---- .dynamic（DBG+655360）----
-    sv(K_DBBASE, 655360);
-    sv(K_DBGLEN, 0);
-    let dv: i64 = 268435456;
-    db_u64(4);  db_u64(dv + (hash_off - data_off));   # DT_HASH
-    db_u64(5);  db_u64(dv + (str_off - data_off));    # DT_STRTAB
-    db_u64(6);  db_u64(dv + (sym_off - data_off));    # DT_SYMTAB
-    db_u64(10); db_u64(strl);                          # DT_STRSZ
-    db_u64(11); db_u64(24);                            # DT_SYMENT
-    db_u64(0);  db_u64(0);                             # DT_NULL
-    # ---- ELF 头 + 3 个 phdr（O_ELF，232 字节；O_ZERO 已挪到 +256）----
-    let e: i64 = heap + O_ELF;
-    let z: i64 = 0;
-    while z < 232 { store8(e + z, 0); z = z + 1; }
-    store8(e, 0x7f); store8(e + 1, 0x45); store8(e + 2, 0x4c); store8(e + 3, 0x46);
-    store8(e + 4, 2);        # ELFCLASS64
-    store8(e + 5, 1);        # ELFDATA2LSB
-    store8(e + 6, 1);        # EV_CURRENT
-    store16(e + 16, 3);      # e_type = ET_DYN
-    store16(e + 18, 0x3e);   # EM_X86_64
-    store32(e + 20, 1);
-    store64(e + 32, 64);     # e_phoff
-    store16(e + 52, 64);     # e_ehsize
-    store16(e + 54, 56);     # e_phentsize
-    store16(e + 56, 3);      # e_phnum
-    store16(e + 58, 64);     # e_shentsize
-    # phdr0: PT_LOAD R+X（ELF头 + phdr + .text）
-    let p: i64 = e + 64;
-    store32(p, 1); store32(p + 4, 5);
-    store64(p + 8, 0); store64(p + 16, 4194304); store64(p + 24, 4194304);
-    store64(p + 32, data_off); store64(p + 40, data_off); store64(p + 48, 4096);
-    # phdr1: PT_LOAD R+W（.data + 动态表）
-    let p2: i64 = e + 120;
-    store32(p2, 1); store32(p2 + 4, 6);
-    store64(p2 + 8, data_off); store64(p2 + 16, dv); store64(p2 + 24, dv);
-    store64(p2 + 32, end - data_off); store64(p2 + 40, end - data_off); store64(p2 + 48, 4096);
-    # phdr2: PT_DYNAMIC
-    let p3: i64 = e + 176;
-    store32(p3, 2); store32(p3 + 4, 6);
-    store64(p3 + 8, dyn_off); store64(p3 + 16, dv + (dyn_off - data_off)); store64(p3 + 24, dv + (dyn_off - data_off));
-    store64(p3 + 32, dynsz); store64(p3 + 40, dynsz); store64(p3 + 48, 8);
-    # 写盘所需长度记给 writer
-    store64(DBG + O_SOL, end);
-    store64(DBG + O_SOL + 8, strl);
-    store64(DBG + O_SOL + 16, syml);
-    store64(DBG + O_SOL + 24, hashl);
-    store64(DBG + O_SOL + 32, dynsz);
-    store64(DBG + O_SOL + 40, data_off);
-    store64(DBG + O_SOL + 48, str_off);
-    store64(DBG + O_SOL + 56, sym_off);
-    store64(DBG + O_SOL + 64, hash_off);
-    store64(DBG + O_SOL + 72, dyn_off);
-    return 0;
-}
-
 fn main() -> i64 {
     # 申请堆：brk 到 16MB
     let brk: i64 = syscall(12, 0, 0, 0, 0, 0, 0);
@@ -16862,13 +16603,6 @@ fn main() -> i64 {
                     if streq(a, "-c") == 1 {
                         sv(K_OBJ, 1);
                     } else {
-                        if streq(a, "-so") == 1 {
-                            # 直接 ET_DYN 共享库：PIC 代码生成（O_SOF=2）+
-                            # gen_so() 输出，不经 ld/gcc（见 gen_so 注释）
-                            sv(K_OBJ, 2);
-                            store64(DBG + O_SOF, 2);
-                            sv(K_DBG, 0);
-                        } else {
                         if streq(a, "-shared") == 1 {
                             sv(K_OBJ, 1);
                             store64(DBG + O_SOF, 1);
@@ -16891,7 +16625,6 @@ fn main() -> i64 {
                                     }
                                 }
                             }
-                        }
                         }
                     }
                 }
@@ -16945,9 +16678,7 @@ fn main() -> i64 {
     # 从未被引用（O_SU==0）。必须在全部解析结束后扫 —— impl/vtable
     # 回填不会引用函数，但虚表 call 不走名字查找，避免误报只在
     # interface 方法上排除：有 vtable 槽位的函数一律算"可能被调用"。
-        # 名字池在后续阶段会被冲掉，导出名必须在此刻快照（见 snapshot_exports）
-    snapshot_exports();
-if gv(K_WARN) == 1 {
+    if gv(K_WARN) == 1 {
         # 先扫虚表：被任何 vtable 槽引用的函数一律算"可能被调用"
         # （虚表 call 不走名字查找），避免对 interface 方法误报。
         # v1.1187: 库文件（lib/ 下）的导出函数/全局量是给 import 方用的，
@@ -17008,38 +16739,33 @@ if gv(K_WARN) == 1 {
     resolve_lambdas();
     resolve_all();
 
+    let m: i64 = sym_lookup_func("main");
+    if m < 0 { return die("no main function\n"); }
+    let ma: i64 = sym_addr(m);
     if gv(K_OBJ) == 0 {
-        let m: i64 = sym_lookup_func("main");
-        if m < 0 { return die("no main function\n"); }
-        let ma: i64 = sym_addr(m);
         let j: i64 = 0;
         while j < 8 {
             store8(heap + O_CODE + MAINPAT + j, (ma >> (j * 8)) & 255);
             j = j + 1;
         }
-        build_elf(4194304 + 176);
     } else {
         # rel32 = 段内偏移之差，与 .text 最终落在哪儿无关
-        # （.o/.so 无入口点，MAINPAT 不参与，但源码里 main 可缺省）
-        if gv(K_OBJ) == 2 {
-            gen_so();
-        } else {
-            let m2: i64 = sym_lookup_func("main");
-            if m2 < 0 { return die("no main function\n"); }
-            let ma2: i64 = sym_addr(m2);
-            let rl0: i64 = (ma2 - 4194480) - (MAINPAT + 4);
-            let j9: i64 = 0;
-            while j9 < 4 {
-                store8(heap + O_CODE + MAINPAT + j9, (rl0 >> (j9 * 8)) & 255);
-                j9 = j9 + 1;
-            }
-            gen_obj();
+        let rl: i64 = (ma - 4194480) - (MAINPAT + 4);
+        let j2: i64 = 0;
+        while j2 < 4 {
+            store8(heap + O_CODE + MAINPAT + j2, (rl >> (j2 * 8)) & 255);
+            j2 = j2 + 1;
         }
+    }
+    if gv(K_OBJ) == 1 {
+        gen_obj();
+    } else {
+        build_elf(4194304 + 176);
     }
 
     # 调试信息：必须在写盘之前生成，因为它会改 ELF header（e_shoff 等）。
     # 不开启 -g 时这段不执行，输出字节与以前完全一致。
-    if gv(K_DBG) == 1 && gv(K_OBJ) == 0 {
+    if gv(K_DBG) == 1 {
         let sz: i64 = (gv(K_CLEN) + 176 + 4095) & -4096;
         gen_info();
         gen_abbrev();
@@ -17052,31 +16778,6 @@ if gv(K_WARN) == 1 {
 
     let ofd: i64 = syscall(2, outpath, 577, 493, 0, 0, 0);
     if ofd < 0 { return die("cannot open output\n"); }
-    if gv(K_OBJ) == 2 {
-        # ---- .so：ELF头+phdr(240) → .text → pad → .data → dynstr → dynsym → hash → dynamic
-        # 各段之间按 gen_so 算出的偏移补零（对齐差值），偏移记在 DBG+O_SOL
-        write_all(ofd, heap + O_ELF, 240);
-        write_all(ofd, heap + O_CODE, gv(K_CLEN));
-        let st0: i64 = DBG + O_SOL;
-        let d_o: i64 = load64(st0 + 40);
-        let s_o: i64 = load64(st0 + 48);
-        let y_o: i64 = load64(st0 + 56);
-        let h_o: i64 = load64(st0 + 64);
-        let n_o: i64 = load64(st0 + 72);
-        write_all(ofd, heap + O_ZERO, d_o - 240 - gv(K_CLEN));
-        write_all(ofd, heap + O_DATA, gv(K_DLEN));
-        write_all(ofd, heap + O_ZERO, s_o - d_o - gv(K_DLEN));
-        write_all(ofd, DBG + O_DBG + 262144, load64(st0 + 8));
-        write_all(ofd, heap + O_ZERO, y_o - s_o - load64(st0 + 8));
-        write_all(ofd, DBG + O_DBG + 0, load64(st0 + 16));
-        write_all(ofd, heap + O_ZERO, h_o - y_o - load64(st0 + 16));
-        write_all(ofd, DBG + O_DBG + 524288, load64(st0 + 24));
-        write_all(ofd, heap + O_ZERO, n_o - h_o - load64(st0 + 24));
-        write_all(ofd, DBG + O_DBG + 655360, load64(st0 + 32));
-        syscall(3, ofd, 0, 0, 0, 0, 0);
-        if had_err > 0 { return 1; }
-        return 0;
-    }
     if gv(K_OBJ) == 1 {
         # ---- .o：ELF 头 → .text → .data → rela → symtab → strtab → shstr → shdr
         write_all(ofd, heap + O_ELF, 64);

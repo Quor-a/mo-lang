@@ -8399,9 +8399,12 @@ fn fs_sysno_generic(n: i64) -> i64 {
     if n == 88  { FS_ATINS = 3; return 37;  }   # symlink → symlinkat(target,-100,linkpath)（dfd 在第 1 参之后）
     if n == 90  { FS_ATINS = 1; return 53;  }   # chmod → fchmodat(AT_FDCWD,...)
     if n == 102 { return 174; }   # getuid
-    if n == 104 { return 177; }   # geteuid
-    if n == 105 { return 176; }   # getgid
-    if n == 106 { return 177; }   # getegid
+    if n == 104 { return 175; }   # geteuid（x86 104——asm-generic 175）
+    if n == 105 { return 146; }   # setuid（x86 105——a64 146）
+    if n == 106 { return 144; }   # setgid（x86 106——a64 144）
+    if n == 107 { return 175; }   # geteuid（x86 107——a64 175）
+    if n == 108 { return 177; }   # getegid（x86 108——a64 177）
+    if n == 120 { return 176; }   # getgid（x86 120——a64 176）
     if n == 257 { return 56;  }   # openat（x86 号直译，asm-generic openat 就是 56）
     if n == 22  { FS_ATTAIL = 1; return 59;  }   # pipe → pipe2（多 flags=0）
     if n == 33  { FS_ATTAIL = 1; return 24;  }   # dup2 → dup3（多 flags=0）
