@@ -7578,6 +7578,12 @@ fn parse_call() -> i64 {
                 mo_cpy(cscratch(), "print_i64");
             }
         }
+        # v1.1302: f64 实参 → print_f64（曾当指针 strlen 崩/乱码）
+        if pk3 == 6 {
+            if sym_lookup_func("print_f64") >= 0 {
+                mo_cpy(cscratch(), "print_f64");
+            }
+        }
     }
     R_SYM = sym_lookup_func(cscratch());
     # 不能先 `CALLD = CALLD - 1` 再取名字：cscratch() 是

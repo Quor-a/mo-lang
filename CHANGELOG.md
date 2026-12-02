@@ -1,5 +1,12 @@
 # 变更记录
 
+## v1.1302.0 —— print f64 分派
+
+- **print(f64 表达式) 分派**：`print(pi)`、`print(pi * 2.0)` 自动改调
+  print_f64——f64 实参此前当指针 strlen 产生乱码/崩溃
+- 回归：tests 526/526；motoko mosh 重编 + s1-s27 基线一致
+- 限制（如实）：print 多实参/命名实参不分派
+
 ## v1.1301.0 —— print 分派扩展到表达式
 
 - **print(表达式) 类型分派**：`print(x + 1)`、`print(add(1,2) * 10)`、
