@@ -3332,6 +3332,10 @@ fn peek_in_kw() -> i64 {
 # v1.1300: 当前 token 是标识符时，扫其后第一个有效 token 是否 ")"。
 #   用于 print(x) 单标识符实参的类型分派（peek_named_colon 同款
 #   源码扫描法：跳空白与 # 注释，不移动 lexer 状态）。
+# v1.1301: 实参类型记录（按 CALLD 分层防嵌套调用覆盖）——
+#   parse_call 实参求值后写入，print 分派读取。
+var CA_T: [2048] i64 = 0;
+
 fn peek_close_paren() -> i64 {
     let p: i64 = gv(K_TOKPOS);
     let tl: i64 = strlen(tokbuf());
@@ -7312,6 +7316,7 @@ fn parse_call() -> i64 {
                     g_push_rax();
                 }
             }
+            store64(CA_T + (CALLD * 32 + na) * 8, R_ETY);   # v1.1301
             na = na + 1;
             npre = npre + 1;
             if accept(",") == 0 {
@@ -7562,6 +7567,18 @@ fn parse_call() -> i64 {
     if na >= 2 { g_pop_rsi(); }
     if na >= 1 { g_pop_rdi(); }
     if na > 6 { arg_restack(na); }
+    # v1.1301: print(整数表达式) 分派 —— 实参求值类型（CA_T 同层记录）
+    #   为 int/bool/byte 且恰一实参时改调 print_i64（覆盖 v1.1300 的
+    #   单标识符限制；命名实参路径未记录 CA_T，保守不分派）。
+    #   此处 CALLD 尚未减 1（见下），cscratch/CA_T 都还是本层。
+    if streq(cscratch(), "print") == 1 && na == 1 && hasnamed == 0 {
+        let pk3: i64 = ty_kind(load64(CA_T + (CALLD * 32 + 0) * 8));
+        if pk3 == 0 || pk3 == 7 || pk3 == 5 {
+            if sym_lookup_func("print_i64") >= 0 {
+                mo_cpy(cscratch(), "print_i64");
+            }
+        }
+    }
     R_SYM = sym_lookup_func(cscratch());
     # 不能先 `CALLD = CALLD - 1` 再取名字：cscratch() 是
     # heap + O_SCR + CALLD*256，CALLD 一减就指向**上一层调用**的槽，
