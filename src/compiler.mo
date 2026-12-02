@@ -3329,6 +3329,32 @@ fn peek_in_kw() -> i64 {
     return 0;
 }
 
+# v1.1300: 当前 token 是标识符时，扫其后第一个有效 token 是否 ")"。
+#   用于 print(x) 单标识符实参的类型分派（peek_named_colon 同款
+#   源码扫描法：跳空白与 # 注释，不移动 lexer 状态）。
+fn peek_close_paren() -> i64 {
+    let p: i64 = gv(K_TOKPOS);
+    let tl: i64 = strlen(tokbuf());
+    let n: i64 = gv(K_SRCLEN);
+    let q: i64 = p + tl;
+    let done: i64 = 0;
+    while q < n {
+        if done == 1 { q = n; }
+        else {
+            let c: i64 = sbyte(q);
+            if c == 32 || c == 9 || c == 10 || c == 13 { q = q + 1; }
+            else {
+                if c == 35 { q = skip_comment(q); }
+                else {
+                    if c == 41 { return 1; }
+                    done = 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 fn peek_named_colon() -> i64 {
     if gv(K_TKIND) != 1 { return 0; }
     let p: i64 = gv(K_TOKPOS);
@@ -7225,6 +7251,20 @@ fn parse_call() -> i64 {
     # print(f"...") / sfmt(dst, f"...") —— 插值字符串特判
     if streq(cscratch(), "print") == 1 {
         if gv(K_TKIND) == 5 { return parse_print_fmt(); }
+        # v1.1300: print(单标识符实参) 类型分派 —— 实参类型为整数/
+        #   bool/byte（kind 0/7/5）时改调 print_i64。曾把 i64 值当
+        #   指针传 strlen 运行时 core dump（print 收 i64 是历史
+        #   兼容约定，类型系统无法区分指针与整数）。字符串变量
+        #   （kind 10/4/3）仍走原 print。
+        if gv(K_TKIND) == 1 && peek_close_paren() == 1 {
+            let psi: i64 = sym_lookup(tokbuf());
+            if psi >= 0 {
+                let pk: i64 = ty_kind(sym_type(psi));
+                if pk == 0 || pk == 7 || pk == 5 {
+                    mo_cpy(cscratch(), "print_i64");
+                }
+            }
+        }
     }
     if streq(cscratch(), "sfmt") == 1 {
         # 第一个参数是目标缓冲（表达式），第二个必须是 f-string
@@ -13606,10 +13646,16 @@ fn parse_global() -> i64 {
         # v1.1128: f64 字面量 → IEEE754 位模式（负号已含于 bits）
         if gv(K_TFLT) == 1 && ty_kind(vt) == 6 {
             v = f64_bits(gv(K_TFDIG), gv(K_TFDIGN), FSTICKY, gneg);
+            next_token();   # v1.1300: f64 位模式路径自己消费字面量
         } else {
-            if gneg == 1 { v = 0 - gv(K_TIVAL); }
+            # v1.1300: 字面量起头的常量表达式统一走 const_expr 折叠——
+            #   `var G: i64 = 0 - 1;` 曾只吃单个字面量 token，随后的
+            #   `- 1` 撞 expect(";") 报 syntax error（r25/r27 两次被迫
+            #   用 `var G: i64 = 0;` workaround）。const_atom 本就支持
+            #   字面量/一元负号/括号/const fn，直接复用。
+            v = const_expr();
+            if gneg == 1 { v = 0 - v; }
         }
-        next_token();
     } else {
         if gv(K_TKIND) == 1 {
             # const 表达式（v1.984）：const_atom 已消费名字，
@@ -16731,6 +16777,13 @@ fn main() -> i64 {
     gen_check_bounds();
     if gv(K_NBER) > 0 { return 1; }
     let had_err: i64 = ERR_N;
+    if had_err > 0 {
+        # v1.1300: 错误汇总行 —— 语义错误计数一目了然（elf 仍生成是
+        #   v1.1032 起的设计决定：错误行之后的正确代码照常可调试）。
+        syscall(1, 2, "moc: compilation failed with ", 30, 0, 0, 0);
+        emit_dec(had_err);
+        syscall(1, 2, " error(s); output still generated for debugging\n", 49, 0, 0, 0);
+    }
 
     # 有语法错误（软恢复后）仍生成 elf，让错误行之后的正确代码照常运行；
     # 退出码由调用方按 ERR_N 判 1。

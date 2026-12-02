@@ -1,5 +1,26 @@
 # 变更记录
 
+## v1.1300.0 —— 开发系统能力提升（编译器三件套）
+
+- **① 全局变量初值支持常量表达式**：`var G: i64 = 0 - 1;`、
+  `var H: i64 = 2 * 3 + 4;` 直接可用。此前字面量起头的初值只吃单个
+  token，随后的 `- 1` 撞 `expect(";")` 报 syntax error——r25/r27 两轮
+  都被迫用 `= 0` workaround。统一走 const_expr 折叠（const_atom 本就
+  支持字面量/一元负号/括号/const fn）；f64 位模式路径保持自行消费
+  字面量（310_global_f64 回归守住）
+- **② print(整数) 类型分派**：`print(x)`（x 为 i64/bool/byte 单标识符）
+  编译期自动改调 print_i64——曾把整数值当指针传 strlen 运行时
+  core dump。str/ptr/数组实参仍走原 print。peek_close_paren 源码
+  扫描法判断单实参（peek_named_colon 同款，不动 lexer 状态）
+- **③ 编译错误汇总行**：`moc: compilation failed with N error(s);
+  output still generated for debugging`——错误 elf 照常产出是
+  v1.1032 起的设计决定（错误行之后正确代码可调试），退出码本就
+  按 ERR_N 判 1，此前只是没有醒目汇总
+- **回归**：tests/run.sh 526/526 全绿；moc 双重自举绿；
+  motoko-lts mosh 用新 moc 重编 + s1-s27 基线一致 + r27 嵌套 case 正常
+- 限制（如实）：print 分派只覆盖单标识符实参——`print(x+1)` 仍需
+  显式 print_i64（表达式类型需实参求值后才知道，留待后续）
+
 ## v1.1156.0
 - **const fn 分支支持**：体内可用 `if` / `else`（任意嵌套）+ 比较运算符
   `== != < <= > >=`（返回 0/1）。此前 if 块被体扫描静默跳过、只折叠最后
