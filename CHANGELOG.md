@@ -11671,3 +11671,11 @@ mo2x uic component DSL 展开 + 版本号规范：
   - tar_pack 保留文件 mode（可执行位随包走，解包即执行），stat 失败回落 0644。
   - pkg list 显示顶层 name/langs（新增 pkg_top_field），多语言包可见。
 - 开发坑（print 分派又一形态）：print(变量) 一律按 i64 分派，持字符串指针的变量须经缓冲 strcpy/strcat 后 print(&buf)。
+
+## 功能3：PyPI 对等包生态 —— 按名安装 + simple 索引（2026-12-03）
+- regserver257.mo（基于 regserver256）：新增 **GET /simple/:name** —— PyPI simple API 对等，按包名返回全部版本行 "name version sha16 file /pkg/<name>-<ver>.tar.gz"；http_max_body 提到 60000。
+  - 修复 regserver256 在当前 crypto.mo 下编译不过（sha256_hex→cr_sha256_hex 改名未跟，加兼容别名）。
+- mopkg 新增 **install <name> <registry-url>**：按名安装。GET /simple/<name> → 版本三元组比较取最新 → 下载 /pkg/<file> → 安装到 .deps/<name> → 扫它的 mo.toml 递归安装依赖（依赖无显式 git/file 来源时回落注册表按名安装，PyPI 语义）→ 追加式 mo.lock（等价 pip freeze，记录顶层安装；传递依赖落 .deps/）。
+- E2E 实测（liby 2.1.3 依赖 libx 1.0.0，注册表 127.0.0.1:18910）：install liby → 下载安装 liby → 递归解析注册表安装 libx → "✓ install 完成: libx v1.0.0 / liby v2.1.3" → mo.lock=liby 2.1.3 → .deps/{liby,libx}/ 就位。
+- 开发坑（本轮再证）：① strstr 返回相对下标非指针（h_simple/client 列切分两处再踩）；② 子进程/同步路径用 malloc 前必须 heap2_init（install 首版 SEGV）→ 改深度槽位全局缓冲；③ 全局队列/缓冲不可重入——递归 install 的本层结果按 depth 槽位隔离；④ moc 覆盖正在运行的二进制静默失败（Text file busy 类）——重建前必须先停进程；⑤ pgrep/pkill -f 会匹配自身 shell 命令行导致自杀，用 ^锚定正则。
+- 限制：install 的 lock 只记顶层包名（传递依赖在 .deps/ 目录可查）；版本约束解析用 major/minor/num 三元组比较取最新，>=/>=/精确匹配约束语法尚未接入 install 路径。

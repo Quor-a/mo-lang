@@ -32,6 +32,11 @@ var RS_VER: [64] byte = 0;
 var RS_SHA: [80] byte = 0;
 
 # 鉴权:POST 请求 query 里必须 token=secret256
+# crypto.mo v1.13xx 改名 cr_sha256_hex —— 本文件历史名兼容别名
+fn sha256_hex(msg: i64, n: i64, dst: i64) -> i64 {
+    return cr_sha256_hex(msg, n, dst);
+}
+
 fn mw_token() -> i64 {
     if streq(&HS_METHOD, "POST") != 1 { return 0; }
     if http_query_param("token") < 0 { return 1; }

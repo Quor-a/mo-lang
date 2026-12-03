@@ -1962,6 +1962,157 @@ fn pkg_write_lock() -> i64 {
 
 var PKG_QUIET: i64 = 0;   # v1.312:fetch --quiet 静默模式
 var PKG_FORCE: i64 = 0;   # v1.315:fetch --force 强制重装
+# 功能3（PyPI 对等）：install <name> <registry-url>
+# GET /simple/<name> → 版本行"name ver sha16 file"→ 取最新版 → 下载 → 安装
+# → 扫它的 mo.toml 递归装依赖（复用 fetch 队列）→ 写 lock
+var IN_BUF: [16384] byte = 0;
+var IN_BEST: [256] byte = 0;
+var IN_BESTURL: [256] byte = 0;
+var IN_LINE: [512] byte = 0;
+var IN_NAME: [128] byte = 0;
+var IN_VER: [64] byte = 0;
+var IN_SHA: [80] byte = 0;
+var IN_FILE: [256] byte = 0;
+var IN_DL: [256] byte = 0;
+var IN_URL: [256] byte = 0;
+var IN_URL2: [256] byte = 0;
+var IN_SAVE: [3072] byte = 0;
+var IN_SLOT: i64 = 0;
+var IN_DEPTN: i64 = 0;
+
+fn pkg_cmd_install(nm: ptr, base: ptr, depth: i64) -> i64 {
+    strcpy(&IN_URL, base);
+    let bl: i64 = strlen(&IN_URL);
+    if bl > 0 && load8(&IN_URL + bl - 1) == 47 { store8(&IN_URL + bl - 1, 0); }
+    # 1) GET /simple/<name>
+    strcpy(&IN_URL2, &IN_URL);
+    strcat(&IN_URL2, "/simple/");
+    strcat(&IN_URL2, nm);
+    # pkg_http_get 下载到文件：simple 响应先落盘再读入
+    strcpy(&IN_BUF, "");
+    let rc: i64 = pkg_http_get(&IN_URL2, "/tmp/mopkg_simple.txt");
+    if rc != 0 { print("✗ install: 注册表查不到 "); print(nm); print("\n"); return 1; }
+    let sn: i64 = read_file("/tmp/mopkg_simple.txt", &IN_BUF, 16384);
+    if sn <= 0 || strstr(&IN_BUF, "/pkg/") < 0 {
+        print("✗ install: 注册表无该包 "); print(nm); print("\n");
+        return 1;
+    }
+    # 2) 解析版本行，取最新版（ver major/minor/num 比较）
+    strcpy(&IN_BEST, "");
+    strcpy(&IN_BESTURL, "");
+    let bi: i64 = -1;
+    let bj: i64 = -1;
+    let bk: i64 = -1;
+    let n2: i64 = strlen(&IN_BUF);
+    let p2: i64 = 0;
+    while p2 < n2 {
+        let e2: i64 = strstr(&IN_BUF + p2, "\n");
+        if e2 < 0 { e2 = n2 - p2; }
+        if e2 > 0 {
+            memcpy(&IN_LINE, &IN_BUF + p2, e2);
+            store8(&IN_LINE + e2, 0);
+            # 列: name ver sha file
+            strcpy(&IN_NAME, &IN_LINE);
+            let c1: i64 = strstr(&IN_LINE, " ");
+            if c1 > 0 {
+                store8(&IN_NAME + c1, 0);
+                let vstart: i64 = &IN_LINE + c1 + 1;
+                strcpy(&IN_VER, vstart);
+                # 版本列截断进 IN_VER 即可，不要截 IN_LINE（后面还要整行取 file 列）
+                # 版本三元组比较
+                bi = pkg_ver_major(&IN_VER);
+                bj = pkg_ver_minor(&IN_VER);
+                bk = pkg_ver_num(&IN_VER);
+                let cb: i64 = pkg_ver_major(&IN_BEST);
+                let cj: i64 = pkg_ver_minor(&IN_BEST);
+                let ck: i64 = pkg_ver_num(&IN_BEST);
+                if IN_BEST[0] == 0 || bi > cb || (bi == cb && bj > cj) || (bi == cb && bj == cj && bk > ck) {
+                    # IN_VER 是 name 之后的整段 rest；版本只取第一个空格前 token
+                    strcpy(&IN_BEST, &IN_VER);
+                    let vsp: i64 = strstr(&IN_BEST, " ");
+                    if vsp > 0 { store8(&IN_BEST + vsp, 0); }
+                    # file 列在第 4 段（兼容无 sha 的 3 列行）
+                    strcpy(&IN_FILE, &IN_LINE);
+                    # file 列 = 最后一个空格后的 token（从行尾倒找；strstr 下标坑不再用）
+                    let flen: i64 = strlen(&IN_FILE);
+                    let fs: i64 = flen - 1;
+                    let fhit: i64 = -1;
+                    while fs >= 0 {
+                        if load8(&IN_FILE + fs) == 32 { fhit = fs; break; }
+                        fs = fs - 1;
+                    }
+                    if fhit >= 0 {
+                        strcpy(&IN_FILE, &IN_FILE + fhit + 1);
+                    } else { store8(&IN_FILE, 0); }
+                }
+            }
+        }
+        p2 = p2 + e2 + 1;
+    }
+    if IN_FILE[0] == 0 { print("✗ install: 索引行无文件列\n"); return 1; }
+    print("install: "); print(nm); print(" v"); print(&IN_BEST); print(" -> "); print(&IN_FILE); print("\n");
+    # 3) 下载到缓存
+    syscall(83, "/tmp/mopkg_cache", 511, 0, 0, 0, 0);      # mkdir（EEXIST 忽略）
+    strcpy(&IN_DL, "/tmp/mopkg_cache/");
+    strcat(&IN_DL, nm);
+    strcat(&IN_DL, ".tgz");
+    strcpy(&IN_URL2, &IN_URL);
+    strcat(&IN_URL2, &IN_FILE);
+    let drc: i64 = pkg_http_get(&IN_URL2, &IN_DL);
+    if drc != 0 { print("✗ install: 下载失败\n"); return 1; }
+    # 4) 安装（file= 路径）+ 递归依赖 + lock（复用 fetch 管线）
+    # 递归会复用全部 IN_* 全局，本层结果按深度存槽位（避免 malloc：同步路径未 init 堆）
+    IN_SLOT = depth;
+    strcpy(&IN_SAVE + IN_SLOT * 384, &IN_BEST);
+    strcpy(&IN_SAVE + IN_SLOT * 384 + 256, nm);
+    QN_N = 0;
+    QPI = 0;
+    if pkg_install(nm, "", "", "", "", &IN_DL) < 0 { return 1; }
+    strcpy(&QBUF2, &PKG_DEP);
+    strcat(&QBUF2, "/");
+    strcat(&QBUF2, nm);
+    strcat(&QBUF2, "/mo.toml");
+    pkg_queue_toml(&QBUF2);
+    let qi: i64 = 0;
+    while qi < QN_N {
+        let qnm: i64 = QN[qi];
+        if PKG_FORCE == 1 || pkg_have(qnm) == 0 {
+            # PyPI 对等语义：依赖没有 git/file 显式来源时，回落注册表按名安装
+            if strlen(QF[qi]) == 0 && strlen(QU[qi]) == 0 {
+                if pkg_cmd_install(qnm, &IN_URL, depth + 1) < 0 { return 1; }
+            } else {
+                if pkg_install(qnm, QU[qi], QR[qi], MPK_QV[qi], QP[qi], QF[qi]) < 0 { return 1; }
+            }
+        }
+        strcpy(&QBUF2, &PKG_DEP);
+        strcat(&QBUF2, "/");
+        strcat(&QBUF2, qnm);
+        strcat(&QBUF2, "/mo.toml");
+        pkg_queue_toml(&QBUF2);
+        qi = qi + 1;
+    }
+    pkg_write_lock();
+    let oslot: i64 = depth;                         # depth 是本层形参，不受递归复用影响
+    strcpy(&QBUF2, "✓ install 完成: ");
+    strcat(&QBUF2, &IN_SAVE + oslot * 384 + 256);
+    strcat(&QBUF2, " v");
+    strcat(&QBUF2, &IN_SAVE + oslot * 384);
+    strcat(&QBUF2, "\n");
+    fputs(&QBUF2);
+    # lock 追加式（等价 pip freeze）：name version 一行
+    let lfd: i64 = fopen(&PKG_LOCK, 1089, 420);
+    if lfd > 0 {
+        strcpy(&QBUF2, &IN_SAVE + oslot * 384 + 256);
+        strcat(&QBUF2, " ");
+        strcat(&QBUF2, &IN_SAVE + oslot * 384);
+        strcat(&QBUF2, "\n");
+        fwrite(lfd, &QBUF2, strlen(&QBUF2));
+        syscall(3, lfd, 0, 0, 0, 0, 0);
+    }
+    IN_DEPTN = IN_DEPTN - 1;
+    return 0;
+}
+
 fn pkg_cmd_fetch() -> i64 {
     let i: i64 = 0;
     let nm: i64 = 0;
@@ -3415,6 +3566,10 @@ fn pkg_dispatch(cmd: ptr) -> i64 {
             return 1;
         }
         return pkg_cmd_publish(pkg_arg2(), pkg_arg3(), pkg_arg4());
+    }
+    if streq(cmd, "install") == 1 {
+        if argc() < 4 { print("用法: mopkg install <name> <registry-url> [--ver a.b.c]\n"); return 2; }
+        return pkg_cmd_install(pkg_arg2(), pkg_arg3(), 0);
     }
     if streq(cmd, "search") == 1 {
         if argc() > 3 {
