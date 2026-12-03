@@ -427,6 +427,7 @@ fn svc_start_keep(i: i64) -> i64 {
     }
     if SDLY[i] > 0 { usleep(SDLY[i] * 1000); }   # 重启延迟真正生效（防风暴）
     svc_start(i);
+    write_state();                            # 重启后立刻落盘，否则 status/restart 看到的还是旧 pid
     print("[init] 重启 pid=");
     print_i64(SPID[i]);
     print(" gen=");
