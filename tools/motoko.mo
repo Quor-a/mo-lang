@@ -1736,6 +1736,7 @@ var SL_POOL: [8192] byte = 0;
 var SL_CTX: [512] byte = 0;
 var SL_TMP2: [1024] byte = 0;
 var SL_LINE: [1024] byte = 0;
+var SL_CT2: [1024] byte = 0;
 var SL_N: i64 = 0;
 
 fn sl_pj(dst: i64, a: i64, b: i64) -> i64 {
@@ -2187,6 +2188,29 @@ fn sl_type_of(ctx: i64, dst: i64) -> i64 {
     return dst;
 }
 
+# 类型是否在 file_contexts 里声明过（裸类型名必须过这一关，防止 label x zzz 假成功）
+fn sl_type_known(t: i64) -> i64 {
+    let rc: i64 = 0;
+    sl_contexts_path(&SL_C);
+    let n: i64 = read_file(&SL_C, &SL_B, 16383);
+    if n <= 0 { return 0; }
+    let tl: i64 = strlen(t);
+    let i: i64 = 0;
+    while i + 8 < n {
+        if load8(&SL_B + i) == 111 && load8(&SL_B + i + 1) == 98 && load8(&SL_B + i + 2) == 106 && load8(&SL_B + i + 3) == 101 && load8(&SL_B + i + 4) == 99 && load8(&SL_B + i + 5) == 116 && load8(&SL_B + i + 6) == 95 && load8(&SL_B + i + 7) == 114 && load8(&SL_B + i + 8) == 58 {
+            let p2: i64 = i + 9;
+            let m: i64 = 1;
+            let k: i64 = 0;
+            while k < tl {
+                if load8(&SL_B + p2 + k) != load8(t + k) { m = 0; k = tl; } else { k = k + 1; }
+            }
+            if m == 1 && load8(&SL_B + p2 + tl) == 58 { rc = 1; }
+        }
+        i = i + 1;
+    }
+    return rc;
+}
+
 # UTC 时间戳：YYYY-MM-DD HH:MM:SS
 fn sl_ts(dst: i64) -> i64 {
     let t: i64 = syscall(201, 0, 0, 0, 0, 0, 0);
@@ -2437,6 +2461,33 @@ fn sl_cmd_label(path: i64, ctx: i64) -> i64 {
     sl_canon(path, &SL_A);
     if ctx == 0 {
         return sl_cmd_context(&SL_A);
+    }
+    # 允许裸类型名（chcon -t 风格）：无冒号就补成 u:object_r:<type>:s0
+    let hasc: i64 = 0;
+    let ci: i64 = 0;
+    while load8(ctx + ci) != 0 {
+        if load8(ctx + ci) == 58 { hasc = 1; }
+        ci = ci + 1;
+    }
+    if hasc == 0 {
+        if sl_type_known(ctx) == 0 {
+            eprint("chcon: 未知类型："); eprint(ctx); eprint_nl();
+            return 1;
+        }
+        sl_pj(&SL_CT2, "u:object_r:", ctx);
+        strcat(&SL_CT2, ":s0");
+        if sl_ctx_set(&SL_A, &SL_CT2) != 0 {
+            eprint("chcon: 无效上下文："); eprint(ctx); eprint_nl();
+            return 1;
+        }
+        print("\033[32m"); print("ok "); print("\033[0m");
+        print("已标记 "); print(&SL_A); print(" -> "); print(&SL_CT2); print_nl();
+        return 0;
+    }
+    sl_type_of(ctx, &SL_D);
+    if sl_type_known(&SL_D) == 0 {
+        eprint("chcon: 未知类型："); eprint(&SL_D); eprint_nl();
+        return 1;
     }
     if sl_ctx_set(&SL_A, ctx) != 0 {
         eprint("chcon: 无效上下文："); eprint(ctx); eprint_nl();
@@ -2716,6 +2767,10 @@ fn sl_cmd_chcon(ac: i64) -> i64 {
         if consumed == 0 { i = i + 1; } else { i = i + consumed; }
     }
     if typ != 0 {
+        if sl_type_known(typ) == 0 {
+            eprint("chcon: 未知类型："); eprint(typ); eprint_nl();
+            return 1;
+        }
         sl_pj(&SL_CTX, "u:object_r:", typ);
         strcat(&SL_CTX, ":s0");
         ctx = &SL_CTX;
