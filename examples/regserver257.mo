@@ -714,7 +714,18 @@ fn h_publish(u: i64, a: i64) -> i64 {
                 let match: i64 = 0;
                 if strstr(&RS_BUF + cur, RS_NAME) == 0 {
                     # 确认首列完整(下一个字符是空格)
-                    if load8(RS_BUF + cur + strlen(&RS_NAME)) == 32 { match = 1; }
+                    if load8(RS_BUF + cur + strlen(&RS_NAME)) == 32 {
+                        # PyPI 对等：同名多版本共存——只有 name+version 都相同才替换旧行
+                        let vs: i64 = cur + strlen(&RS_NAME) + 1;
+                        let vl: i64 = strlen(&RS_VER);
+                        let vm: i64 = 1;
+                        let vk: i64 = 0;
+                        while vk <= vl {
+                            if load8(RS_BUF + vs + vk) != load8(&RS_VER + vk) { vm = 0; }
+                            vk = vk + 1;
+                        }
+                        if vm == 1 { match = 1; }
+                    }
                 }
                 if match == 0 {
                     # 保留该行:memcpy 到 &RS_BUF + w…… 同缓冲前移安全(w<=cur)

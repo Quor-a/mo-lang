@@ -79,6 +79,9 @@ var QPI: i64 = 0;
 var QPATH: [512] byte = 0;
 var MPK_QBUF: [2048] byte = 0;
 var QBUF2: [512] byte = 0;
+var QBUF3: [128] byte = 0;
+var QBUF5: [256] byte = 0;
+var QBUF4: [384] byte = 0;
 var QVER: [256] byte = 0;
 var QCM: [256] byte = 0;
 
@@ -1908,6 +1911,51 @@ fn pkg_have(nm: ptr) -> i64 {
     return 1;
 }
 
+fn pkg_lock_scan() -> i64 {
+    # install 专用 lock：扫 .deps/ 全部已装包（含递归依赖），写 [[package]] 条目
+    let fd: i64 = fopen(&PKG_LOCK, 577, 420);
+    if fd < 0 { print("✗ 无法写 mo.lock\n"); return 0 - 1; }
+    store8(&QBUF2, 0);
+    let dh: i64 = dir_open(&PKG_DEP);
+    if dh >= 0 {
+        let nm: i64 = &QBUF3;
+        while dir_next(nm, 0) == 1 {
+            strcpy(&QBUF4, &PKG_DEP);
+            strcat(&QBUF4, "/");
+            strcat(&QBUF4, nm);
+            strcat(&QBUF4, "/mo.toml");
+            if exists(&QBUF4) == 1 && is_file(&QBUF4) == 1 {
+                store8(&QVER, 0);
+                if pkg_load_toml(&QBUF4) >= 0 {
+                    pkg_top_field(&PKG_TXT, "version", &QVER);
+                    pkg_top_field(&PKG_TXT, "name", nm);
+                    # 去 toml 引号
+                    if load8(nm) == 34 {
+                        strcpy(&QBUF5, nm + 1);
+                        strcpy(nm, &QBUF5);
+                        let qn2: i64 = strlen(nm) - 1;
+                        if qn2 >= 0 && load8(nm + qn2) == 34 { store8(nm + qn2, 0); }
+                    }
+                    if load8(&QVER) == 34 {
+                        strcpy(&QBUF5, &QVER + 1);
+                        strcpy(&QVER, &QBUF5);
+                        let qv2: i64 = strlen(&QVER) - 1;
+                        if qv2 >= 0 && load8(&QVER + qv2) == 34 { store8(&QVER + qv2, 0); }
+                    }
+                }
+                strcat(&QBUF2, "[[package]]\nname = \"");
+                strcat(&QBUF2, nm);
+                strcat(&QBUF2, "\"\nversion = \"");
+                strcat(&QBUF2, &QVER);
+                strcat(&QBUF2, "\"\n");
+            }
+        }
+        dir_close();
+    }
+    fwrite(fd, &QBUF2, strlen(&QBUF2));
+    syscall(3, fd, 0, 0, 0, 0, 0);
+    return 0;
+}
 fn pkg_write_lock() -> i64 {
     let fd: i64 = fopen(&PKG_LOCK, 577, 420);
     let i: i64 = 0;
@@ -1980,7 +2028,7 @@ var IN_SAVE: [3072] byte = 0;
 var IN_SLOT: i64 = 0;
 var IN_DEPTN: i64 = 0;
 
-fn pkg_cmd_install(nm: ptr, base: ptr, depth: i64) -> i64 {
+fn pkg_cmd_install(nm: ptr, base: ptr, depth: i64, want: ptr) -> i64 {
     strcpy(&IN_URL, base);
     let bl: i64 = strlen(&IN_URL);
     if bl > 0 && load8(&IN_URL + bl - 1) == 47 { store8(&IN_URL + bl - 1, 0); }
@@ -2000,6 +2048,7 @@ fn pkg_cmd_install(nm: ptr, base: ptr, depth: i64) -> i64 {
     # 2) 解析版本行，取最新版（ver major/minor/num 比较）
     strcpy(&IN_BEST, "");
     strcpy(&IN_BESTURL, "");
+    strcpy(&IN_FILE, "");
     let bi: i64 = -1;
     let bj: i64 = -1;
     let bk: i64 = -1;
@@ -2026,7 +2075,28 @@ fn pkg_cmd_install(nm: ptr, base: ptr, depth: i64) -> i64 {
                 let cb: i64 = pkg_ver_major(&IN_BEST);
                 let cj: i64 = pkg_ver_minor(&IN_BEST);
                 let ck: i64 = pkg_ver_num(&IN_BEST);
-                if IN_BEST[0] == 0 || bi > cb || (bi == cb && bj > cj) || (bi == cb && bj == cj && bk > ck) {
+                # want 约束过滤（PyPI 对等）：无约束取最新；有约束只留满足者
+                let okv: i64 = 1;
+                if strlen(want) > 0 {
+                    # 约束三元组
+                    let wop: i64 = 0;          # 0=exact 1=ge 2=le 3=gt 4=lt
+                    let wv: i64 = want;
+                    if strstr(want, ">=") == 0 { wop = 1; wv = want + 2; }
+                    if strstr(want, "<=") == 0 { wop = 2; wv = want + 2; }
+                    if strstr(want, ">") == 0 && wop == 0 { wop = 3; wv = want + 1; }
+                    if strstr(want, "<") == 0 && wop == 0 { wop = 4; wv = want + 1; }
+                    if strstr(want, "=") == 0 && wop == 0 { wv = want + 1; }
+                    let wi: i64 = pkg_ver_major(wv);
+                    let wj: i64 = pkg_ver_minor(wv);
+                    let wk: i64 = pkg_ver_num(wv);
+                    if wop == 0 { if bi != wi || bj != wj || bk != wk { okv = 0; } }
+                    if wop == 1 { if bi < wi || (bi == wi && bj < wj) || (bi == wi && bj == wj && bk < wk) { okv = 0; } }
+                    if wop == 2 { if bi > wi || (bi == wi && bj > wj) || (bi == wi && bj == wj && bk > wk) { okv = 0; } }
+                    if wop == 3 { if bi <= wi { okv = 0; } }
+                    if wop == 4 { if bi >= wi { okv = 0; } }
+                }
+                if okv == 1 {
+                    if IN_BEST[0] == 0 || bi > cb || (bi == cb && bj > cj) || (bi == cb && bj == cj && bk > ck) {
                     # IN_VER 是 name 之后的整段 rest；版本只取第一个空格前 token
                     strcpy(&IN_BEST, &IN_VER);
                     let vsp: i64 = strstr(&IN_BEST, " ");
@@ -2045,11 +2115,16 @@ fn pkg_cmd_install(nm: ptr, base: ptr, depth: i64) -> i64 {
                         strcpy(&IN_FILE, &IN_FILE + fhit + 1);
                     } else { store8(&IN_FILE, 0); }
                 }
+                }   # okv
             }
         }
         p2 = p2 + e2 + 1;
     }
-    if IN_FILE[0] == 0 { print("✗ install: 索引行无文件列\n"); return 1; }
+    if IN_FILE[0] == 0 {
+        if strlen(want) > 0 { print("✗ install: 无满足约束 "); print(want); print(" 的版本 "); print(nm); print("\n"); }
+        else { print("✗ install: 索引行无文件列\n"); }
+        return 1;
+    }
     print("install: "); print(nm); print(" v"); print(&IN_BEST); print(" -> "); print(&IN_FILE); print("\n");
     # 3) 下载到缓存
     syscall(83, "/tmp/mopkg_cache", 511, 0, 0, 0, 0);      # mkdir（EEXIST 忽略）
@@ -2079,7 +2154,7 @@ fn pkg_cmd_install(nm: ptr, base: ptr, depth: i64) -> i64 {
         if PKG_FORCE == 1 || pkg_have(qnm) == 0 {
             # PyPI 对等语义：依赖没有 git/file 显式来源时，回落注册表按名安装
             if strlen(QF[qi]) == 0 && strlen(QU[qi]) == 0 {
-                if pkg_cmd_install(qnm, &IN_URL, depth + 1) < 0 { return 1; }
+                if pkg_cmd_install(qnm, &IN_URL, depth + 1, MPK_QV[qi]) != 0 { return 1; }
             } else {
                 if pkg_install(qnm, QU[qi], QR[qi], MPK_QV[qi], QP[qi], QF[qi]) < 0 { return 1; }
             }
@@ -2099,16 +2174,7 @@ fn pkg_cmd_install(nm: ptr, base: ptr, depth: i64) -> i64 {
     strcat(&QBUF2, &IN_SAVE + oslot * 384);
     strcat(&QBUF2, "\n");
     fputs(&QBUF2);
-    # lock 追加式（等价 pip freeze）：name version 一行
-    let lfd: i64 = fopen(&PKG_LOCK, 1089, 420);
-    if lfd > 0 {
-        strcpy(&QBUF2, &IN_SAVE + oslot * 384 + 256);
-        strcat(&QBUF2, " ");
-        strcat(&QBUF2, &IN_SAVE + oslot * 384);
-        strcat(&QBUF2, "\n");
-        fwrite(lfd, &QBUF2, strlen(&QBUF2));
-        syscall(3, lfd, 0, 0, 0, 0, 0);
-    }
+    if depth == 0 { pkg_lock_scan(); }   # 顶层收尾：扫 .deps 全量写 lock（含传递依赖）
     IN_DEPTN = IN_DEPTN - 1;
     return 0;
 }
@@ -3569,7 +3635,7 @@ fn pkg_dispatch(cmd: ptr) -> i64 {
     }
     if streq(cmd, "install") == 1 {
         if argc() < 4 { print("用法: mopkg install <name> <registry-url> [--ver a.b.c]\n"); return 2; }
-        return pkg_cmd_install(pkg_arg2(), pkg_arg3(), 0);
+        return pkg_cmd_install(pkg_arg2(), pkg_arg3(), 0, "");
     }
     if streq(cmd, "search") == 1 {
         if argc() > 3 {

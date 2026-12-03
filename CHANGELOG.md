@@ -11678,4 +11678,5 @@ mo2x uic component DSL 展开 + 版本号规范：
 - mopkg 新增 **install <name> <registry-url>**：按名安装。GET /simple/<name> → 版本三元组比较取最新 → 下载 /pkg/<file> → 安装到 .deps/<name> → 扫它的 mo.toml 递归安装依赖（依赖无显式 git/file 来源时回落注册表按名安装，PyPI 语义）→ 追加式 mo.lock（等价 pip freeze，记录顶层安装；传递依赖落 .deps/）。
 - E2E 实测（liby 2.1.3 依赖 libx 1.0.0，注册表 127.0.0.1:18910）：install liby → 下载安装 liby → 递归解析注册表安装 libx → "✓ install 完成: libx v1.0.0 / liby v2.1.3" → mo.lock=liby 2.1.3 → .deps/{liby,libx}/ 就位。
 - 开发坑（本轮再证）：① strstr 返回相对下标非指针（h_simple/client 列切分两处再踩）；② 子进程/同步路径用 malloc 前必须 heap2_init（install 首版 SEGV）→ 改深度槽位全局缓冲；③ 全局队列/缓冲不可重入——递归 install 的本层结果按 depth 槽位隔离；④ moc 覆盖正在运行的二进制静默失败（Text file busy 类）——重建前必须先停进程；⑤ pgrep/pkill -f 会匹配自身 shell 命令行导致自杀，用 ^锚定正则。
-- 限制：install 的 lock 只记顶层包名（传递依赖在 .deps/ 目录可查）；版本约束解析用 major/minor/num 三元组比较取最新，>=/>=/精确匹配约束语法尚未接入 install 路径。
+- 限制消除（同日收尾）：①版本约束已接入 install——依赖 `version=">=1.0.0"/"1.2.3"(精确)/">"/"<"/"<="` 逐候选过滤，无可满足版本报错 rc=1；②mo.lock 改为扫 .deps/ 全量写 [[package]]（含传递依赖）；③regserver publish 去重改为 name+version——同名多版本共存（PyPI simple 语义）。
+- 实测：libx 0.9.0+1.0.0 同存注册表；liby(dep >=1.0.0) → 选中 1.0.0；liby2(dep >=9.0.0) → "✗ 无满足约束" rc=1；lock 含 libx+liby 双条目；tests 526/526 回归全绿。
