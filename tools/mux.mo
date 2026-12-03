@@ -248,6 +248,10 @@ fn spawn_pane(slot: i64) -> i64 {
 # 每个 pane 一条 128 行的行缓冲（每行 512 字节定长）
 let GRID: [131072] byte = 0;  # 4 屏 × 40 行 × 100 列 × 5 字节（宽 + 3×UTF8 + 属性）
 let ALT: [4] i64 = 0;         # 每 pane 当前屏：0 主 / 1 备用
+let HIST: [262144] byte = 0;  # 2 pane × 200 行 × 100 列 × 5 字节 滚动历史
+let HW: [8] i64 = 0;          # 历史写指针
+let HC: [8] i64 = 0;          # 历史行数
+let VIEW: [8] i64 = 0;        # 回看偏移（0=实时）
 let GR: [8] i64 = 0;          # 按 slot = pane*2 + 屏
 let GC: [8] i64 = 0;
 let GATTR: [8] i64 = 0;
@@ -307,9 +311,40 @@ fn gclear_all() -> i64 {
     return 0;
 }
 
+fn hcell(p: i64, slot: i64, c: i64) -> i64 { return p * 131072 + slot * 500 + c * 5; }
+
+fn hist_push(p: i64, r: i64) -> i64 {
+    let hw: i64 = load64(&HW + p * 8);
+    let cols: i64 = load64(&GCOLS + p * 8);
+    let c: i64 = 0;
+    while c < 100 {
+        let o1: i64 = gcell(p, r, c);
+        let o2: i64 = hcell(p, hw, c);
+        if c < cols {
+            store8(&HIST + o2, load8(&GRID + o1));
+            store8(&HIST + o2 + 1, load8(&GRID + o1 + 1));
+            store8(&HIST + o2 + 2, load8(&GRID + o1 + 2));
+            store8(&HIST + o2 + 3, load8(&GRID + o1 + 3));
+            store8(&HIST + o2 + 4, load8(&GRID + o1 + 4));
+        } else {
+            store8(&HIST + o2, 1);
+            store8(&HIST + o2 + 1, 32);
+            store8(&HIST + o2 + 2, 0);
+            store8(&HIST + o2 + 3, 0);
+            store8(&HIST + o2 + 4, 0);
+        }
+        c = c + 1;
+    }
+    store64(&HW + p * 8, (hw + 1) % 200);
+    let hc: i64 = load64(&HC + p * 8);
+    if hc < 200 { store64(&HC + p * 8, hc + 1); }
+    return 0;
+}
+
 fn gscroll(p: i64) -> i64 {
     let rows: i64 = load64(&GROWS + p * 8);
     let cols: i64 = load64(&GCOLS + p * 8);
+    if load64(&ALT + p * 8) == 0 { hist_push(p, 0); }
     let r: i64 = 0;
     while r < rows - 1 {
         let c: i64 = 0;
@@ -628,6 +663,58 @@ fn fwn(n: i64) -> i64 {
     return fws(&t);
 }
 
+fn ghist_line(p: i64, abs: i64, w: i64, attr: i64) -> i64 {
+    let hw: i64 = load64(&HW + p * 8);
+    let hc: i64 = load64(&HC + p * 8);
+    let idx: i64 = (hw - hc + abs + 400) % 200;
+    let c: i64 = 0;
+    let cur: i64 = attr;
+    while c < w {
+        let at: i64 = load8(&HIST + hcell(p, idx, c) + 4);
+        if at != cur {
+            fws("\x1b[0");
+            if (at & 1) == 1 { fws(";1"); }
+            if (at & 2) == 2 { fws(";7"); }
+            let fg: i64 = (at >> 2) & 7;
+            if fg > 0 { fws(";3"); fwn(fg); }
+            let bg: i64 = (at >> 5) & 7;
+            if bg > 0 { fws(";4"); fwn(bg); }
+            fws("m");
+            cur = at;
+        }
+        let cw: i64 = load8(&HIST + hcell(p, idx, c));
+        let b0: i64 = load8(&HIST + hcell(p, idx, c) + 1);
+        let b1: i64 = load8(&HIST + hcell(p, idx, c) + 2);
+        let b2: i64 = load8(&HIST + hcell(p, idx, c) + 3);
+        if cw == 0 {
+            c = c + 1;
+        } else {
+            let bb0: i64 = b0;
+            if bb0 < 32 { bb0 = 32; }
+            let ob: [4] byte = 0;
+            store8(&ob, bb0);
+            let on: i64 = 1;
+            if b1 > 0 { store8(&ob + 1, b1); on = 2; }
+            if b2 > 0 { store8(&ob + 2, b2); on = 3; }
+            fw(&ob, on);
+            c = c + cw;
+        }
+    }
+    return 0;
+}
+
+fn gvline(p: i64, fr: i64, w: i64, attr: i64) -> i64 {
+    let hh: i64 = load64(&HC + p * 8);
+    let gh: i64 = load64(&GROWS + p * 8);
+    let o: i64 = load64(&VIEW + p * 8);
+    let abs: i64 = hh - o + fr;
+    if abs >= 0 && abs < hh { return ghist_line(p, abs, w, attr); }
+    let r: i64 = abs - hh;
+    if r < 0 { r = 0; }
+    if r >= gh { return 0; }
+    return gline(p, r, w, attr);
+}
+
 fn gline(p: i64, r: i64, w: i64, attr: i64) -> i64 {
     let cols: i64 = load64(&GCOLS + p * 8);
     let c: i64 = 0;
@@ -681,19 +768,19 @@ fn render(c: i64) -> i64 {
     while fr < rows - 1 {
         fws("\x1b["); fwn(fr + 1); fws(";1H\x1b[0m");
         if sp == 0 {
-            gline(0, fr, cols, 0);
+            gvline(0, fr, cols, 0);
         } else if sp == 1 {
-            gline(0, fr, load64(&GCOLS), 0);
+            gvline(0, fr, load64(&GCOLS), 0);
             fws("|");
-            gline(1, fr, cols - load64(&GCOLS) - 1, 0);
+            gvline(1, fr, cols - load64(&GCOLS) - 1, 0);
         } else {
             let l1: i64 = (rows - 1) / 2;
             if fr == l1 {
                 fws("--------");
             } else if fr < l1 {
-                gline(0, fr, cols, 0);
+                gvline(0, fr, cols, 0);
             } else {
-                gline(1, fr - l1 - 1, cols, 0);
+                gvline(1, fr - l1 - 1, cols, 0);
             }
         }
         fws("\x1b[K");
@@ -702,6 +789,7 @@ fn render(c: i64) -> i64 {
     fws("\x1b["); fwn(rows); fws(";1H\x1b[7m mux "); fws(&SESSNAME);
     if sp == 0 { fws(" | split off"); } else if sp == 1 { fws(" | split v"); } else { fws(" | split h"); }
     fws(" | focus "); fwn(load64(&FOC) + 1);
+    if load64(&VIEW + load64(&FOC) * 8) > 0 { fws(" | view "); fwn(load64(&VIEW + load64(&FOC) * 8)); }
     fws(" | ^b % \" o d \x1b[0m\x1b[K");
     # 光标落到焦点 pane
     let gr: i64 = load64(&GR + load64(&FOC) * 8);
@@ -794,6 +882,19 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
     } else if streq(&cmd, "FOC") == 1 {
         if load64(&SPLIT) > 0 {
             if load64(&FOC) == 0 { store64(&FOC, 1); } else { store64(&FOC, 0); }
+        }
+        store64(&DIRTY, 1);
+    } else if s_starts(&cmd, "SCROLL ") == 1 {
+        let v: i64 = atoi(&cmd + 7);
+        let p: i64 = load64(&FOC);
+        if v == 0 {
+            store64(&VIEW + p * 8, 0);
+        } else {
+            let hc: i64 = load64(&HC + p * 8);
+            let nv: i64 = load64(&VIEW + p * 8) - v;
+            if nv < 0 { nv = 0; }
+            if nv > hc { nv = hc; }
+            store64(&VIEW + p * 8, nv);
         }
         store64(&DIRTY, 1);
     } else if s_starts(&cmd, "RES ") == 1 {
@@ -946,6 +1047,21 @@ fn handle_ctrl(fd: i64, ch: i64) -> i64 {
     if ch == 100 { return 1; }
     if ch == 37 { isplit(fd, 1); }
     if ch == 34 { isplit(fd, 2); }
+    if ch == 91 {
+        let b4: [32] byte = 0;
+        store8(&b4, RS); strcpy(&b4 + 1, "SCROLL -8\n");
+        cwrite(fd, &b4, slen(&b4));
+    }
+    if ch == 93 {
+        let b5: [32] byte = 0;
+        store8(&b5, RS); strcpy(&b5 + 1, "SCROLL 8\n");
+        cwrite(fd, &b5, slen(&b5));
+    }
+    if ch == 113 {
+        let b6: [32] byte = 0;
+        store8(&b6, RS); strcpy(&b6 + 1, "SCROLL 0\n");
+        cwrite(fd, &b6, slen(&b6));
+    }
     if ch == 111 {
         let b: [32] byte = 0;
         store8(&b, RS);
