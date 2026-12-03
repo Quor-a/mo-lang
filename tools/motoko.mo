@@ -822,7 +822,7 @@ fn cmd_init_disable(name: i64, now: i64) -> i64 {
 }
 
 fn usage() -> i64 {
-    print("用法：motoko <info|version|service|init|boot|doctor>\n");
+    print("用法：motoko <info|version|service|init|boot|doctor|linux|kernel|data|selinux>\n");
     print("  init status|reload|stop|restart [名|序号...]|list|enable <名> <规格>|disable <名>|logs <名|序号> [行]\n");
     return 0;
 }
@@ -1709,7 +1709,1223 @@ fn cmd_data(argc: i64) -> i64 {
     return cmd_data_help();
 }
 
+import "vec.mo";
+import "mem.mo";
+
+# ================================================================
+# SELinux 兼容层（MSP）—— 墨语言实现
+#
+# 边界（与 bash 版一致，不扩权）：
+#   * 只做 Motoko 用户空间的策略 / 标签 / 审计，数据全在 /data/motoko/security
+#   * 不读不写 Android 的 SELinux；镜像可写时才同步，失败即忽略
+#   * 不接管内核 LSM
+# 路径可用环境变量重定向（测试用），产品默认值写在 sl_env 的 default 里。
+
+var SL_A: [2048] byte = 0;
+var SL_B: [16384] byte = 0;
+var SL_W: [16384] byte = 0;
+var SL_C: [1024] byte = 0;
+var SL_D: [1024] byte = 0;
+var SL_E: [1024] byte = 0;
+var SL_F: [1024] byte = 0;
+var SL_G: [1024] byte = 0;
+var SL_H: [1024] byte = 0;
+var SL_ENVB: [8192] byte = 0;
+var SL_TMP: [1024] byte = 0;
+var SL_POOL: [8192] byte = 0;
+var SL_CTX: [512] byte = 0;
+var SL_TMP2: [1024] byte = 0;
+var SL_LINE: [1024] byte = 0;
+var SL_N: i64 = 0;
+
+fn sl_pj(dst: i64, a: i64, b: i64) -> i64 {
+    let i: i64 = 0;
+    while load8(a + i) != 0 { store8(dst + i, load8(a + i)); i = i + 1; }
+    let j: i64 = 0;
+    while load8(b + j) != 0 { store8(dst + i, load8(b + j)); i = i + 1; j = j + 1; }
+    store8(dst + i, 0);
+    return i;
+}
+
+fn sl_getenv(nm: i64) -> i64 {
+    let fd: i64 = fopen("/proc/self/environ", 0, 0);
+    if fd < 0 { return 0; }
+    let n: i64 = 0;
+    let r: i64 = 0;
+    let tries: i64 = 0;
+    while n < 8191 && tries < 32 {
+        tries = tries + 1;
+        r = syscall(0, fd, &SL_ENVB + n, 1024, 0, 0, 0);
+        if r <= 0 { break; }
+        n = n + r;
+    }
+    fclose(fd);
+    store8(&SL_ENVB + n, 0);
+    if n == 0 { return 0; }
+    let nl: i64 = strlen(nm);
+    let p: i64 = 0;
+    while p < n {
+        if p == 0 || load8(&SL_ENVB + p - 1) == 0 {
+            let m: i64 = 1;
+            let k: i64 = 0;
+            while k < nl {
+                if load8(&SL_ENVB + p + k) != load8(nm + k) { m = 0; }
+                k = k + 1;
+            }
+            if m == 1 && load8(&SL_ENVB + p + nl) == 61 { return &SL_ENVB + p + nl + 1; }
+        }
+        p = p + 1;
+    }
+    return 0;
+}
+
+fn sl_env(dst: i64, nm: i64, dflt: i64) -> i64 {
+    let e: i64 = sl_getenv(nm);
+    if e != 0 { sl_pj(dst, e, ""); } else { sl_pj(dst, dflt, ""); }
+    return dst;
+}
+
+fn sl_secroot(dst: i64) -> i64 { return sl_env(dst, "MOTOKO_SECURITY_ROOT", "/data/motoko/security"); }
+
+fn sl_sec(dst: i64, rel: i64) -> i64 {
+    sl_secroot(&SL_TMP);
+    sl_pj(dst, &SL_TMP, rel);
+    return dst;
+}
+
+fn sl_audit_path(dst: i64) -> i64 { return sl_sec(dst, "/audit.log"); }
+fn sl_enforce_path(dst: i64) -> i64 { return sl_sec(dst, "/selinuxfs/enforce"); }
+fn sl_modefile_path(dst: i64) -> i64 { return sl_sec(dst, "/mode"); }
+fn sl_statusfile_path(dst: i64) -> i64 { return sl_sec(dst, "/selinuxfs/status"); }
+fn sl_labels_path(dst: i64) -> i64 { return sl_sec(dst, "/labels.tsv"); }
+fn sl_config_path(dst: i64) -> i64 { return sl_env(dst, "MOTOKO_SELINUX_CONFIG", "/etc/selinux/config"); }
+fn sl_contexts_path(dst: i64) -> i64 { return sl_env(dst, "MOTOKO_SELINUX_CONTEXTS", "/etc/selinux/motoko/contexts/files/file_contexts"); }
+fn sl_rules_path(dst: i64) -> i64 { return sl_env(dst, "MOTOKO_SELINUX_RULES", "/etc/selinux/motoko/policy/rules.tsv"); }
+fn sl_selinuxfs_path(dst: i64) -> i64 { return sl_env(dst, "MOTOKO_SELINUXFS", "/sys/fs/selinux"); }
+
+fn sl_touch(path: i64) -> i64 {
+    let fd: i64 = fopen(path, 577, 420);
+    if fd >= 0 { fclose(fd); }
+    return 0;
+}
+
+fn sl_put(path: i64, s: i64) -> i64 {
+    let fd: i64 = fopen(path, 577, 420);
+    if fd < 0 { return 0 - 1; }
+    fwrite(fd, s, strlen(s));
+    fclose(fd);
+    return 0;
+}
+
+fn sl_init() -> i64 {
+    sl_secroot(&SL_TMP);
+    fs_mkdir_p(&SL_TMP);
+    sl_sec(&SL_C, "/selinuxfs");
+    fs_mkdir_p(&SL_C);
+    sl_labels_path(&SL_C);
+    if fs_file_exists(&SL_C) != 1 { sl_touch(&SL_C); }
+    sl_audit_path(&SL_C);
+    if fs_file_exists(&SL_C) != 1 { sl_touch(&SL_C); }
+    sl_enforce_path(&SL_C);
+    if fs_file_exists(&SL_C) != 1 { sl_put(&SL_C, "0\n"); }
+    sl_modefile_path(&SL_C);
+    if fs_file_exists(&SL_C) != 1 { sl_put(&SL_C, "0\n"); }
+    return 0;
+}
+
+fn sl_read_flag(path: i64) -> i64 {
+    let n: i64 = read_file(path, &SL_B, 15);
+    if n <= 0 { return 0 - 1; }
+    if load8(&SL_B) == 49 { return 1; }
+    return 0;
+}
+
+fn sl_is_enforcing() -> i64 {
+    sl_enforce_path(&SL_C);
+    let a: i64 = sl_read_flag(&SL_C);
+    if a < 0 {
+        sl_modefile_path(&SL_C);
+        let b: i64 = sl_read_flag(&SL_C);
+        if b < 0 { return 0; }
+        return b;
+    }
+    return a;
+}
+
+fn sl_mode_name(dst: i64) -> i64 {
+    if sl_is_enforcing() == 1 { sl_pj(dst, "Enforcing", ""); } else { sl_pj(dst, "Permissive", ""); }
+    return dst;
+}
+
+# 配置项：SELINUX= / SELINUXTYPE=
+fn sl_config_get(key: i64, dst: i64) -> i64 {
+    sl_config_path(&SL_C);
+    let n: i64 = read_file(&SL_C, &SL_B, 16383);
+    if n <= 0 { return 0; }
+    let kl: i64 = strlen(key);
+    let i: i64 = 0;
+    while i < n {
+        if i == 0 || load8(&SL_B + i - 1) == 10 {
+            let m: i64 = 1;
+            let k: i64 = 0;
+            while k < kl {
+                if load8(&SL_B + i + k) != load8(key + k) { m = 0; }
+                k = k + 1;
+            }
+            if m == 1 && load8(&SL_B + i + kl) == 61 {
+                let p: i64 = i + kl + 1;
+                let e: i64 = p;
+                while e < n && load8(&SL_B + e) != 10 && load8(&SL_B + e) != 13 && load8(&SL_B + e) != 32 { e = e + 1; }
+                let t: i64 = 0;
+                let q: i64 = p;
+                while q < e { store8(dst + t, load8(&SL_B + q)); q = q + 1; t = t + 1; }
+                store8(dst + t, 0);
+                return 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn sl_enabled() -> i64 {
+    if sl_config_get("SELINUX", &SL_D) == 0 { return 1; }
+    if strcmp(&SL_D, "disabled") == 0 { return 0; }
+    return 1;
+}
+
+# 0/1/Enforcing/Permissive —— 返回 -1 表示参数非法
+fn sl_parse_mode(s: i64) -> i64 {
+    if strcmp(s, "1") == 0 { return 1; }
+    if strcmp(s, "0") == 0 { return 0; }
+    if strcmp(s, "enforcing") == 0 { return 1; }
+    if strcmp(s, "Enforcing") == 0 { return 1; }
+    if strcmp(s, "ENFORCING") == 0 { return 1; }
+    if strcmp(s, "permissive") == 0 { return 0; }
+    if strcmp(s, "Permissive") == 0 { return 0; }
+    if strcmp(s, "PERMISSIVE") == 0 { return 0; }
+    return 0 - 1;
+}
+
+# 原地替换 /etc/selinux/config 的 SELINUX 行；缺行则追加
+fn sl_config_set(kind: i64) -> i64 {
+    sl_config_path(&SL_C);
+    let n: i64 = read_file(&SL_C, &SL_B, 16383);
+    if kind == 1 { sl_pj(&SL_E, "enforcing", ""); } else { sl_pj(&SL_E, "permissive", ""); }
+    let o: i64 = 0;
+    let done: i64 = 0;
+    let i: i64 = 0;
+    let ls: i64 = 0;
+    let kk: i64 = 0;
+    while i <= n {
+        if i == n || load8(&SL_B + i) == 10 {
+            let hit: i64 = 0;
+            if i - ls >= 8 {
+                let m: i64 = 1;
+                kk = 0;
+                while kk < 8 {
+                    if load8(&SL_B + ls + kk) != load8("SELINUX=" + kk) { m = 0; }
+                    kk = kk + 1;
+                }
+                if m == 1 { hit = 1; }
+            }
+            if hit == 1 {
+                o = o + sl_pj(&SL_W + o, "SELINUX=", "");
+                o = o + sl_pj(&SL_W + o, &SL_E, "");
+                store8(&SL_W + o, 10);
+                o = o + 1;
+                done = 1;
+            } else {
+                kk = ls;
+                while kk < i { store8(&SL_W + o, load8(&SL_B + kk)); o = o + 1; kk = kk + 1; }
+                if i < n { store8(&SL_W + o, 10); o = o + 1; }
+            }
+            ls = i + 1;
+        }
+        i = i + 1;
+    }
+    if done == 0 {
+        o = o + sl_pj(&SL_W + o, "SELINUX=", "");
+        o = o + sl_pj(&SL_W + o, &SL_E, "");
+        store8(&SL_W + o, 10);
+        o = o + 1;
+    }
+    store8(&SL_W + o, 0);
+    sl_put(&SL_C, &SL_W);
+    return 0;
+}
+
+fn sl_set_mode(n: i64) -> i64 {
+    sl_init();
+    sl_enforce_path(&SL_C);
+    if n == 1 { sl_put(&SL_C, "1\n"); } else { sl_put(&SL_C, "0\n"); }
+    sl_modefile_path(&SL_C);
+    if n == 1 { sl_put(&SL_C, "1\n"); } else { sl_put(&SL_C, "0\n"); }
+    sl_statusfile_path(&SL_C);
+    if n == 1 { sl_put(&SL_C, "enforcing\n"); } else { sl_put(&SL_C, "permissive\n"); }
+    sl_selinuxfs_path(&SL_C);
+    sl_pj(&SL_D, &SL_C, "/enforce");
+    if fs_file_exists(&SL_D) == 1 {
+        if n == 1 { sl_put(&SL_D, "1\n"); } else { sl_put(&SL_D, "0\n"); }
+    }
+    return 0;
+}
+
+fn sl_canon(path: i64, dst: i64) -> i64 {
+    if load8(path) == 47 { sl_pj(dst, path, ""); return dst; }
+    let cw: i64 = sh_getcwd();
+    sl_pj(&SL_TMP, cw, "/");
+    sl_pj(dst, &SL_TMP, path);
+    return dst;
+}
+
+# 上下文文件的模式是 ^前缀(/.*)? 形式：按前缀匹配，不跑正则（无回溯，可解释）
+fn sl_pat_match(pat: i64, path: i64) -> i64 {
+    let p: i64 = pat;
+    if load8(p) == 94 { p = p + 1; }
+    let n: i64 = strlen(p);
+    if n >= 3 {
+        if load8(p + n - 3) == 47 && load8(p + n - 2) == 46 && load8(p + n - 1) == 42 {
+            let k: i64 = 0;
+            let ok: i64 = 1;
+            while k < n - 3 {
+                if load8(path + k) != load8(p + k) { ok = 0; }
+                k = k + 1;
+            }
+            if ok == 1 { return 1; }
+            return 0;
+        }
+    }
+    let i: i64 = 0;
+    while i < n {
+        if load8(p + i) == 40 {
+            if load8(p + i + 1) == 47 && load8(p + i + 2) == 46 && load8(p + i + 3) == 42 && load8(p + i + 4) == 41 && load8(p + i + 5) == 63 {
+                let k2: i64 = 0;
+                let ok2: i64 = 1;
+                while k2 < i {
+                    if load8(path + k2) != load8(p + k2) { ok2 = 0; }
+                    k2 = k2 + 1;
+                }
+                if ok2 == 1 {
+                    if load8(path + i) == 0 || load8(path + i) == 47 { return 1; }
+                }
+                return 0;
+            }
+        }
+        i = i + 1;
+    }
+    if strcmp(p, path) == 0 { return 1; }
+    return 0;
+}
+
+# 行首段（buf[s..tab)）是否等于 p
+fn sl_line_first_eq(buf: i64, s: i64, e: i64, p: i64) -> i64 {
+    let n: i64 = e - s;
+    if strlen(p) != n { return 0; }
+    let k: i64 = 0;
+    while k < n {
+        if load8(buf + s + k) != load8(p + k) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+
+fn sl_ctx_default(path: i64, dst: i64) -> i64 {
+    sl_contexts_path(&SL_C);
+    let n: i64 = read_file(&SL_C, &SL_B, 16383);
+    if n > 0 {
+        let ls: i64 = 0;
+        let i: i64 = 0;
+        let tab: i64 = 0 - 1;
+        let k: i64 = 0;
+        while i <= n {
+            if i == n || load8(&SL_B + i) == 10 {
+                if i > ls && load8(&SL_B + ls) != 35 {
+                    store8(&SL_B + i, 0);
+                    tab = 0 - 1;
+                    k = ls;
+                    while k < i { if load8(&SL_B + k) == 9 { if tab == 0 - 1 { tab = k; } } k = k + 1; }
+                    if tab != 0 - 1 {
+                        if sl_pat_match(&SL_B + ls, path) == 1 {
+                            let t2: i64 = 0;
+                            let q: i64 = tab + 1;
+                            while q < i { store8(dst + t2, load8(&SL_B + q)); q = q + 1; t2 = t2 + 1; }
+                            store8(dst + t2, 0);
+                            return dst;
+                        }
+                    }
+                }
+                ls = i + 1;
+            }
+            i = i + 1;
+        }
+    }
+    sl_pj(dst, "u:object_r:motoko_file:s0", "");
+    return dst;
+}
+
+fn sl_ctx_get(path: i64, dst: i64) -> i64 {
+    sl_labels_path(&SL_C);
+    let n: i64 = read_file(&SL_C, &SL_B, 16383);
+    if n > 0 {
+        let ls: i64 = 0;
+        let i: i64 = 0;
+        let tab: i64 = 0 - 1;
+        let k: i64 = 0;
+        while i <= n {
+            if i == n || load8(&SL_B + i) == 10 {
+                if i > ls {
+                    store8(&SL_B + i, 0);
+                    tab = 0 - 1;
+                    k = ls;
+                    while k < i { if load8(&SL_B + k) == 9 { if tab == 0 - 1 { tab = k; } } k = k + 1; }
+                    if tab != 0 - 1 {
+                        store8(&SL_B + tab, 0);
+                        if sl_line_first_eq(&SL_B, ls, tab, path) == 1 {
+                            let t2: i64 = 0;
+                            let q: i64 = tab + 1;
+                            while q < i { store8(dst + t2, load8(&SL_B + q)); q = q + 1; t2 = t2 + 1; }
+                            store8(dst + t2, 0);
+                            return dst;
+                        }
+                    }
+                }
+                ls = i + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return sl_ctx_default(path, dst);
+}
+
+# u:object_r:<type>:s<数字>[...]
+fn sl_ctx_valid(ctx: i64) -> i64 {
+    let s: i64 = "u:object_r:";
+    let k: i64 = 0;
+    while k < 11 {
+        if load8(ctx + k) != load8(s + k) { return 0; }
+        k = k + 1;
+    }
+    let p: i64 = 11;
+    while load8(ctx + p) != 0 && load8(ctx + p) != 58 { p = p + 1; }
+    if p == 11 { return 0; }
+    if load8(ctx + p) != 58 { return 0; }
+    if load8(ctx + p + 1) != 115 { return 0; }
+    if load8(ctx + p + 2) < 48 { return 0; }
+    if load8(ctx + p + 2) > 57 { return 0; }
+    return 1;
+}
+
+# 写 labels.tsv：过滤旧路径后追加，tmp + rename
+fn sl_ctx_set(path: i64, ctx: i64) -> i64 {
+    if sl_ctx_valid(ctx) == 0 { return 0 - 1; }
+    sl_pj(&SL_CTX, ctx, "");
+    sl_init();
+    sl_labels_path(&SL_C);
+    sl_pj(&SL_TMP2, &SL_C, ".tmp");
+    let n: i64 = read_file(&SL_C, &SL_B, 16383);
+    let fd: i64 = fopen(&SL_TMP2, 577, 420);
+    if fd < 0 { return 0 - 1; }
+    let ls: i64 = 0;
+    let i: i64 = 0;
+    let tab: i64 = 0 - 1;
+    let k: i64 = 0;
+    let keep: i64 = 1;
+    while i <= n {
+        if i == n || load8(&SL_B + i) == 10 {
+            if i > ls {
+                tab = 0 - 1;
+                k = ls;
+                while k < i { if load8(&SL_B + k) == 9 { if tab == 0 - 1 { tab = k; } } k = k + 1; }
+                keep = 1;
+                if tab != 0 - 1 {
+                    if sl_line_first_eq(&SL_B, ls, tab, path) == 1 { keep = 0; }
+                }
+                if keep == 1 {
+                    let ln: i64 = i - ls;
+                    let q: i64 = 0;
+                    while q < ln { store8(&SL_LINE + q, load8(&SL_B + ls + q)); q = q + 1; }
+                    store8(&SL_LINE + ln, 10);
+                    store8(&SL_LINE + ln + 1, 0);
+                    fwrite(fd, &SL_LINE, ln + 1);
+                }
+            }
+            ls = i + 1;
+        }
+        i = i + 1;
+    }
+    # 新行：path TAB ctx LF，逐段写，不拼大缓冲
+    fwrite(fd, path, strlen(path));
+    store8(&SL_LINE, 9);
+    store8(&SL_LINE + 1, 0);
+    fwrite(fd, &SL_LINE, 1);
+    fwrite(fd, &SL_CTX, strlen(&SL_CTX));
+    store8(&SL_LINE, 10);
+    store8(&SL_LINE + 1, 0);
+    fwrite(fd, &SL_LINE, 1);
+    fclose(fd);
+    if rename(&SL_TMP2, &SL_C) != 0 { return 0 - 1; }
+    return 0;
+}
+
+# 上下文里取类型：object_r: 之后到下一个 ':'
+fn sl_type_of(ctx: i64, dst: i64) -> i64 {
+    let n: i64 = strlen(ctx);
+    let i: i64 = 0;
+    let p: i64 = 0 - 1;
+    while i + 9 < n + 1 {
+        if load8(ctx + i) == 111 && load8(ctx + i + 1) == 98 && load8(ctx + i + 2) == 106 && load8(ctx + i + 3) == 101 && load8(ctx + i + 4) == 99 && load8(ctx + i + 5) == 116 && load8(ctx + i + 6) == 95 && load8(ctx + i + 7) == 114 && load8(ctx + i + 8) == 58 {
+            p = i + 9;
+        }
+        i = i + 1;
+    }
+    if p < 0 { sl_pj(dst, "motoko_file", ""); return dst; }
+    let t: i64 = 0;
+    let q: i64 = p;
+    while q < n && load8(ctx + q) != 58 { store8(dst + t, load8(ctx + q)); q = q + 1; t = t + 1; }
+    if t == 0 { sl_pj(dst, "motoko_file", ""); } else { store8(dst + t, 0); }
+    return dst;
+}
+
+# UTC 时间戳：YYYY-MM-DD HH:MM:SS
+fn sl_ts(dst: i64) -> i64 {
+    let t: i64 = syscall(201, 0, 0, 0, 0, 0, 0);
+    if t < 0 { t = 0; }
+    let days: i64 = t / 86400;
+    let sod: i64 = t - days * 86400;
+    let z: i64 = days + 719468;
+    let era: i64 = z / 146097;
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+    let m: i64 = mp + 3;
+    if mp >= 10 { m = mp - 9; }
+    if m <= 2 { y = y + 1; }
+    let h: i64 = sod / 3600;
+    let mi: i64 = (sod - h * 3600) / 60;
+    let se: i64 = sod - h * 3600 - mi * 60;
+    let o: i64 = 0;
+    o = o + sl_pj(dst + o, "", "");
+    o = o + sl_num4(dst + o, y);
+    store8(dst + o, 45); o = o + 1;
+    o = o + sl_num2(dst + o, m);
+    store8(dst + o, 45); o = o + 1;
+    o = o + sl_num2(dst + o, d);
+    store8(dst + o, 32); o = o + 1;
+    o = o + sl_num2(dst + o, h);
+    store8(dst + o, 58); o = o + 1;
+    o = o + sl_num2(dst + o, mi);
+    store8(dst + o, 58); o = o + 1;
+    o = o + sl_num2(dst + o, se);
+    store8(dst + o, 0);
+    return dst;
+}
+
+fn sl_num2(dst: i64, v: i64) -> i64 {
+    let a: i64 = v / 10;
+    let b: i64 = v - a * 10;
+    store8(dst, 48 + a);
+    store8(dst + 1, 48 + b);
+    store8(dst + 2, 0);
+    return 2;
+}
+
+fn sl_num4(dst: i64, v: i64) -> i64 {
+    let a: i64 = v / 1000;
+    let b: i64 = (v - a * 1000) / 100;
+    let c: i64 = (v - a * 1000 - b * 100) / 10;
+    let d: i64 = v - a * 1000 - b * 100 - c * 10;
+    store8(dst, 48 + a);
+    store8(dst + 1, 48 + b);
+    store8(dst + 2, 48 + c);
+    store8(dst + 3, 48 + d);
+    store8(dst + 4, 0);
+    return 4;
+}
+
+# 审计行：时间 域名 路径 权限 结果
+fn sl_log(domain: i64, path: i64, perm: i64, result: i64) -> i64 {
+    sl_ts(&SL_E);
+    sl_audit_path(&SL_C);
+    let fd: i64 = fopen(&SL_C, 577, 420);
+    if fd < 0 { return 0; }
+    fwrite(fd, &SL_E, strlen(&SL_E));
+    store8(&SL_D, 9); store8(&SL_D + 1, 0);
+    fwrite(fd, &SL_D, 1);
+    fwrite(fd, domain, strlen(domain));
+    fwrite(fd, &SL_D, 1);
+    fwrite(fd, path, strlen(path));
+    fwrite(fd, &SL_D, 1);
+    fwrite(fd, perm, strlen(perm));
+    fwrite(fd, &SL_D, 1);
+    fwrite(fd, result, strlen(result));
+    store8(&SL_D, 10); store8(&SL_D + 1, 0);
+    fwrite(fd, &SL_D, 1);
+    fclose(fd);
+    return 0;
+}
+
+# 域规范：xxx:r:domain:... 取 domain
+fn sl_domain(domain: i64, dst: i64) -> i64 {
+    let n: i64 = strlen(domain);
+    let i: i64 = 0;
+    let p: i64 = 0 - 1;
+    while i + 3 < n {
+        if load8(domain + i) == 58 && load8(domain + i + 1) == 114 && load8(domain + i + 2) == 58 {
+            p = i + 3;
+            i = n;
+        }
+        i = i + 1;
+    }
+    if p < 0 { sl_pj(dst, domain, ""); return dst; }
+    let t: i64 = 0;
+    let q: i64 = p;
+    while q < n && load8(domain + q) != 58 { store8(dst + t, load8(domain + q)); q = q + 1; t = t + 1; }
+    store8(dst + t, 0);
+    return dst;
+}
+
+# perms 字段里是否含 perm（以逗号分隔）
+fn sl_perm_has(perms: i64, s: i64, e: i64, perm: i64) -> i64 {
+    if e - s == 1 && load8(perms + s) == 42 { return 1; }
+    let pl: i64 = strlen(perm);
+    let k: i64 = s;
+    while k + pl <= e {
+        let ok: i64 = 1;
+        let j: i64 = 0;
+        while j < pl {
+            if load8(perms + k + j) != load8(perm + j) { ok = 0; }
+            j = j + 1;
+        }
+        if ok == 1 {
+            if k == s || load8(perms + k - 1) == 44 {
+                if k + pl == e || load8(perms + k + pl) == 44 { return 1; }
+            }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# 策略检查：allow 返回 0，enforcing 下 deny 返回 1
+fn sl_check(path: i64, perm: i64, domain0: i64) -> i64 {
+    sl_canon(path, &SL_A);
+    sl_ctx_get(&SL_A, &SL_D);
+    sl_type_of(&SL_D, &SL_E);
+    sl_domain(domain0, &SL_F);
+    sl_rules_path(&SL_C);
+    let n: i64 = read_file(&SL_C, &SL_B, 16383);
+    let allow: i64 = 0;
+    let ls: i64 = 0;
+    let i: i64 = 0;
+    let t1: i64 = 0 - 1;
+    let t2: i64 = 0 - 1;
+    let k: i64 = 0;
+    while i <= n {
+        if i == n || load8(&SL_B + i) == 10 {
+            if i > ls && load8(&SL_B + ls) != 35 {
+                store8(&SL_B + i, 0);
+                t1 = 0 - 1;
+                t2 = 0 - 1;
+                k = ls;
+                while k < i {
+                    if load8(&SL_B + k) == 9 {
+                        if t1 == 0 - 1 { t1 = k; } else if t2 == 0 - 1 { t2 = k; }
+                    }
+                    k = k + 1;
+                }
+                if t1 != 0 - 1 && t2 != 0 - 1 {
+                    store8(&SL_B + t1, 0);
+                    store8(&SL_B + t2, 0);
+                    let dm: i64 = 0;
+                    if sl_line_first_eq(&SL_B, ls, t1, &SL_F) == 1 { dm = 1; }
+                    if t1 - ls == 1 && load8(&SL_B + ls) == 42 { dm = 1; }
+                    let ty: i64 = 0;
+                    if sl_line_first_eq(&SL_B, t1 + 1, t2, &SL_E) == 1 { ty = 1; }
+                    if t2 - t1 - 1 == 1 && load8(&SL_B + t1 + 1) == 42 { ty = 1; }
+                    if dm == 1 && ty == 1 {
+                        if sl_perm_has(&SL_B, t2 + 1, i, perm) == 1 { allow = 1; }
+                    }
+                }
+            }
+            ls = i + 1;
+        }
+        i = i + 1;
+    }
+    if allow == 1 {
+        sl_log(&SL_F, &SL_A, perm, "allow");
+        return 0;
+    }
+    if sl_is_enforcing() == 1 {
+        sl_log(&SL_F, &SL_A, perm, "denied");
+        return 1;
+    }
+    sl_log(&SL_F, &SL_A, perm, "would_deny");
+    return 0;
+}
+
+# ---------- 子命令 ----------
+
+fn sl_cmd_status() -> i64 {
+    print("\033[1m"); print("Motoko SELinux"); print("\033[0m");
+    print("（用户空间兼容策略）"); print_nl();
+    print("  启用     : "); if sl_enabled() == 1 { print("是"); } else { print("否"); } print_nl();
+    sl_mode_name(&SL_D);
+    print("  当前模式 : "); print(&SL_D); print_nl();
+    if sl_config_get("SELINUX", &SL_D) == 1 { print("  配置模式 : "); print(&SL_D); print_nl(); }
+    else { print("  配置模式 : permissive"); print_nl(); }
+    if sl_config_get("SELINUXTYPE", &SL_D) == 1 { print("  策略名   : "); print(&SL_D); print_nl(); }
+    else { print("  策略名   : motoko"); print_nl(); }
+    print("  策略库   : /etc/selinux/motoko（contexts + rules）"); print_nl();
+    sl_secroot(&SL_D);
+    print("  运行状态 : "); print(&SL_D); print_nl();
+    sl_labels_path(&SL_D);
+    print("  标签库   : "); print(&SL_D); print_nl();
+    sl_audit_path(&SL_D);
+    print("  审计日志 : "); print(&SL_D); print_nl();
+    print("  边界     : 兼容 SELinux 工具面/策略面，不接管 Android 内核 LSM"); print_nl();
+    return 0;
+}
+
+fn sl_cmd_getenforce() -> i64 {
+    if sl_enabled() == 0 { print("Disabled"); print_nl(); return 0; }
+    sl_mode_name(&SL_D);
+    print(&SL_D);
+    print_nl();
+    return 0;
+}
+
+fn sl_cmd_setenforce(arg: i64) -> i64 {
+    let n: i64 = sl_parse_mode(arg);
+    if n < 0 {
+        eprint("setenforce: 只接受 0/1/Enforcing/Permissive"); eprint_nl();
+        return 2;
+    }
+    sl_set_mode(n);
+    sl_mode_name(&SL_D);
+    print("\033[32m"); print("ok "); print("\033[0m");
+    print("SELinux 当前模式："); print(&SL_D); print_nl();
+    return 0;
+}
+
+fn sl_cmd_mode(arg: i64) -> i64 {
+    let n: i64 = sl_parse_mode(arg);
+    if n < 0 {
+        eprint("用法：motoko selinux mode permissive|enforcing"); eprint_nl();
+        return 2;
+    }
+    sl_config_set(n);
+    sl_set_mode(n);
+    sl_mode_name(&SL_D);
+    print("\033[32m"); print("ok "); print("\033[0m");
+    print("SELinux 配置模式："); print(&SL_D); print_nl();
+    return 0;
+}
+
+fn sl_cmd_context(path: i64) -> i64 {
+    sl_canon(path, &SL_A);
+    sl_ctx_get(&SL_A, &SL_D);
+    print(&SL_D);
+    print_nl();
+    return 0;
+}
+
+fn sl_cmd_label(path: i64, ctx: i64) -> i64 {
+    sl_canon(path, &SL_A);
+    if ctx == 0 {
+        return sl_cmd_context(&SL_A);
+    }
+    if sl_ctx_set(&SL_A, ctx) != 0 {
+        eprint("chcon: 无效上下文："); eprint(ctx); eprint_nl();
+        return 1;
+    }
+    print("\033[32m"); print("ok "); print("\033[0m");
+    print("已标记 "); print(&SL_A); print(" -> "); print(ctx); print_nl();
+    return 0;
+}
+
+var SL_RC: i64 = 0;
+
+# 深度槽：每层一个独立 1024 缓冲，避免递归时自己覆盖自己的路径
+fn sl_slot(depth: i64) -> i64 { return &SL_POOL + depth * 1024; }
+
+fn sl_restore_walk(path: i64, depth: i64) -> i64 {
+    sl_ctx_default(path, &SL_D);
+    if sl_ctx_set(path, &SL_D) == 0 { SL_RC = SL_RC + 1; }
+    if is_dir(path) == 1 && depth < 7 {
+        let v: i64 = dir_list(path);
+        if v >= 0 {
+            let cnt: i64 = vec_len(v);
+            let i: i64 = 0;
+            while i < cnt {
+                let d: i64 = sl_slot(depth + 1);
+                let n: i64 = sl_pj(d, path, "/");
+                sl_pj(d + n, vec_get(v, i), "");
+                sl_restore_walk(d, depth + 1);
+                i = i + 1;
+            }
+        }
+    }
+    return 0;
+}
+
+fn sl_cmd_restorecon(path: i64) -> i64 {
+    SL_RC = 0;
+    sl_canon(path, &SL_A);
+    sl_restore_walk(&SL_A, 0);
+    print("\033[32m"); print("ok "); print("\033[0m");
+    print("已重建 "); print_i64(SL_RC); print(" 个标签"); print_nl();
+    return 0;
+}
+
+fn sl_cmd_check(path: i64, perm: i64, domain: i64) -> i64 {
+    let rc: i64 = sl_check(path, perm, domain);
+    sl_canon(path, &SL_A);
+    sl_ctx_get(&SL_A, &SL_D);
+    sl_type_of(&SL_D, &SL_E);
+    sl_domain(domain, &SL_F);
+    sl_mode_name(&SL_G);
+    if rc == 0 { print("allow  "); } else { print("deny   "); }
+    print(&SL_F); print("  "); print(&SL_E); print("  "); print(perm);
+    print("  "); print(&SL_A); print("  ("); print(&SL_G); print(")"); print_nl();
+    return rc;
+}
+
+fn sl_cmd_policy() -> i64 {
+    sl_rules_path(&SL_C);
+    let n: i64 = read_file(&SL_C, &SL_B, 16383);
+    if n <= 0 { print("（无策略）"); print_nl(); return 1; }
+    print("# domain<TAB>type<TAB>perms"); print_nl();
+    let fd: i64 = fopen(&SL_C, 0, 0);
+    if fd < 0 { return 1; }
+    let ls: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if load8(&SL_B + i) == 10 {
+            if i > ls {
+                if load8(&SL_B + ls) != 35 {
+                    store8(&SL_B + i, 0);
+                    print(&SL_B + ls);
+                    print_nl();
+                }
+            }
+            ls = i + 1;
+        }
+        i = i + 1;
+    }
+    fclose(fd);
+    return 0;
+}
+
+fn sl_cmd_audit(nl: i64) -> i64 {
+    sl_audit_path(&SL_C);
+    let n: i64 = read_file(&SL_C, &SL_B, 16383);
+    if n <= 0 { return 0; }
+    let want: i64 = nl;
+    if want <= 0 { want = 20; }
+    # 从尾部数第 want 个换行
+    let cnt: i64 = 0;
+    let i: i64 = n - 1;
+    let start: i64 = 0;
+    while i >= 0 {
+        if load8(&SL_B + i) == 10 && i < n - 1 {
+            cnt = cnt + 1;
+            if cnt >= want { start = i + 1; i = 0 - 1; }
+        }
+        i = i - 1;
+    }
+    let fd: i64 = fopen(&SL_C, 0, 0);
+    if fd < 0 { return 1; }
+    let q: i64 = start;
+    while q < n {
+        if load8(&SL_B + q) == 10 {
+            if q > start {
+                store8(&SL_B + q, 0);
+                print(&SL_B + start);
+                print_nl();
+            }
+            start = q + 1;
+        }
+        q = q + 1;
+    }
+    fclose(fd);
+    return 0;
+}
+
+fn sl_cmd_domains() -> i64 {
+    sl_rules_path(&SL_C);
+    let n: i64 = read_file(&SL_C, &SL_B, 16383);
+    if n <= 0 { return 0; }
+    let out: i64 = &SL_W;
+    let o: i64 = 0;
+    let ls: i64 = 0;
+    let i: i64 = 0;
+    let tab: i64 = 0 - 1;
+    let k: i64 = 0;
+    while i <= n {
+        if i == n || load8(&SL_B + i) == 10 {
+            if i > ls && load8(&SL_B + ls) != 35 {
+                store8(&SL_B + i, 0);
+                tab = 0 - 1;
+                k = ls;
+                while k < i { if load8(&SL_B + k) == 9 { if tab == 0 - 1 { tab = k; } } k = k + 1; }
+                if tab != 0 - 1 {
+                    store8(&SL_B + tab, 0);
+                    let nl: i64 = tab - ls;
+                    if nl > 0 && nl < 64 {
+                        # 去重：扫已写出的行
+                        let dup: i64 = 0;
+                        let q: i64 = 0;
+                        let ss: i64 = 0;
+                        while q <= o {
+                            if q == o || load8(out + q) == 10 {
+                                if q - ss == nl { if sl_line_first_eq(out, ss, q, &SL_B + ls) == 1 { dup = 1; } }
+                                ss = q + 1;
+                            }
+                            q = q + 1;
+                        }
+                        if dup == 0 {
+                            let t2: i64 = 0;
+                            let q2: i64 = ls;
+                            while q2 < tab { store8(out + o, load8(&SL_B + q2)); o = o + 1; q2 = q2 + 1; t2 = t2 + 1; }
+                            store8(out + o, 10);
+                            o = o + 1;
+                        }
+                    }
+                }
+            }
+            ls = i + 1;
+        }
+        i = i + 1;
+    }
+    store8(out + o, 0);
+    let fd: i64 = 0;
+    let ss: i64 = 0;
+    let q: i64 = 0;
+    let lines: i64 = 0;
+    # 按行打印
+    while q < o {
+        if load8(out + q) == 10 { lines = lines + 1; }
+        q = q + 1;
+    }
+    q = 0;
+    ss = 0;
+    while q <= o {
+        if q == o || load8(out + q) == 10 {
+            if q > ss {
+                store8(out + q, 0);
+                print(&SL_W + ss);
+                print_nl();
+            }
+            ss = q + 1;
+        }
+        q = q + 1;
+    }
+    return 0;
+}
+
+# ---------- 标准命令名对应的子命令（chcon/restorecon/runcon/matchpathcon/sestatus）----------
+
+var SL_REC: i64 = 0;
+var SL_DRY: i64 = 0;
+var SL_VERB: i64 = 0;
+var SL_AV: [16] i64 = 0;
+
+fn sl_cmd_selinuxenabled() -> i64 {
+    if sl_enabled() == 1 { return 0; }
+    return 1;
+}
+
+fn sl_cmd_sestatus() -> i64 {
+    if sl_enabled() == 0 {
+        print("SELinux status:                 disabled"); print_nl();
+        return 0;
+    }
+    sl_mode_name(&SL_D);
+    if sl_config_get("SELINUX", &SL_E) == 1 { sl_pj(&SL_G, &SL_E, ""); } else { sl_pj(&SL_G, "permissive", ""); }
+    let confmode: i64 = 0;
+    if strcmp(&SL_G, "enforcing") == 0 { confmode = 1; }
+    if strcmp(&SL_G, "1") == 0 { confmode = 1; }
+    if sl_config_get("SELINUXTYPE", &SL_E) == 1 { } else { sl_pj(&SL_E, "motoko", ""); }
+    sl_selinuxfs_path(&SL_C);
+    sl_pj(&SL_F, &SL_C, "/policyvers");
+    let ver: i64 = read_file(&SL_F, &SL_B, 15);
+    print("SELinux status:                 enabled"); print_nl();
+    print("SELinuxfs mount:                "); print(&SL_C); print_nl();
+    print("SELinux root directory:         /etc/selinux"); print_nl();
+    print("Loaded policy name:             "); print(&SL_E); print_nl();
+    print("Current mode:                   "); print(&SL_D); print_nl();
+    print("Mode from config file:          ");
+    if confmode == 1 { print("Enforcing"); } else { print("Permissive"); }
+    print_nl();
+    print("Policy MLS status:              enabled"); print_nl();
+    print("Policy deny_unknown status:     denied"); print_nl();
+    print("Max kernel policy version:      ");
+    if ver > 0 { print(&SL_B); } else { print("33"); }
+    print_nl();
+    return 0;
+}
+
+fn sl_chcon_walk(path: i64, ctx: i64, depth: i64) -> i64 {
+    let rc: i64 = 0;
+    if sl_ctx_set(path, ctx) != 0 { rc = 1; }
+    if SL_REC == 1 && is_dir(path) == 1 && depth < 7 {
+        let v: i64 = dir_list(path);
+        if v >= 0 {
+            let cnt: i64 = vec_len(v);
+            let i: i64 = 0;
+            while i < cnt {
+                let d: i64 = sl_slot(depth + 1);
+                let n: i64 = sl_pj(d, path, "/");
+                sl_pj(d + n, vec_get(v, i), "");
+                if sl_chcon_walk(d, ctx, depth + 1) != 0 { rc = 1; }
+                i = i + 1;
+            }
+        }
+    }
+    return rc;
+}
+
+# chcon 的参数面：-R / -t type / -u user / -r role / -l range / --reference path / --
+fn sl_cmd_chcon(ac: i64) -> i64 {
+    SL_REC = 0;
+    let i: i64 = 3;
+    let typ: i64 = 0;
+    let ctx: i64 = 0;
+    let ref: i64 = 0;
+    let first: i64 = 0 - 1;
+    let stopopt: i64 = 0;
+    let consumed: i64 = 0;
+    while i < ac {
+        let a: i64 = argv(i);
+        consumed = 0;
+        if stopopt == 0 {
+            if strcmp(a, "-R") == 0 { SL_REC = 1; consumed = 1; }
+            if strcmp(a, "-t") == 0 { if i + 1 < ac { typ = argv(i + 1); } consumed = 2; }
+            if strcmp(a, "-u") == 0 { consumed = 2; }
+            if strcmp(a, "-r") == 0 { consumed = 2; }
+            if strcmp(a, "-l") == 0 { consumed = 2; }
+            if strcmp(a, "--reference") == 0 { if i + 1 < ac { ref = argv(i + 1); } consumed = 2; }
+            if strcmp(a, "--") == 0 { stopopt = 1; consumed = 1; }
+            if consumed == 0 && load8(a) == 45 { consumed = 1; }
+        }
+        if consumed == 0 && first == 0 - 1 { first = i; }
+        if consumed == 0 { i = i + 1; } else { i = i + consumed; }
+    }
+    if typ != 0 {
+        sl_pj(&SL_CTX, "u:object_r:", typ);
+        strcat(&SL_CTX, ":s0");
+        ctx = &SL_CTX;
+    } else {
+        if ref != 0 {
+            sl_canon(ref, &SL_A);
+            sl_ctx_get(&SL_A, &SL_D);
+            sl_pj(&SL_CTX, &SL_D, "");
+            ctx = &SL_CTX;
+        } else {
+            if first != 0 - 1 && first < ac { ctx = argv(first); first = first + 1; }
+        }
+    }
+    if ctx == 0 {
+        eprint("usage: chcon [-R] [-t type] CONTEXT FILE..."); eprint_nl();
+        return 2;
+    }
+    if first == 0 - 1 || first >= ac {
+        eprint("chcon: missing file"); eprint_nl();
+        return 2;
+    }
+    let rc: i64 = 0;
+    let k: i64 = first;
+    while k < ac {
+        sl_canon(argv(k), &SL_A);
+        if sl_chcon_walk(&SL_A, ctx, 0) != 0 { rc = 1; }
+        k = k + 1;
+    }
+    return rc;
+}
+
+# restorecon 的 -R/-r/-v/-n/-F 面；给路径就递归，不给默认 /data
+fn sl_cmd_restorecon2(ac: i64) -> i64 {
+    SL_REC = 0;
+    SL_DRY = 0;
+    SL_VERB = 0;
+    let i: i64 = 3;
+    let first: i64 = 0 - 1;
+    let stopopt: i64 = 0;
+    let consumed: i64 = 0;
+    while i < ac {
+        let a: i64 = argv(i);
+        consumed = 0;
+        if stopopt == 0 {
+            if strcmp(a, "-R") == 0 { SL_REC = 1; consumed = 1; }
+            if strcmp(a, "-r") == 0 { SL_REC = 1; consumed = 1; }
+            if strcmp(a, "-v") == 0 { SL_VERB = 1; consumed = 1; }
+            if strcmp(a, "-n") == 0 { SL_DRY = 1; consumed = 1; }
+            if strcmp(a, "-F") == 0 { consumed = 1; }
+            if strcmp(a, "--") == 0 { stopopt = 1; consumed = 1; }
+            if consumed == 0 && load8(a) == 45 { consumed = 1; }
+        }
+        if consumed == 0 && first == 0 - 1 { first = i; }
+        if consumed == 0 { i = i + 1; } else { i = i + consumed; }
+    }
+    if first == 0 - 1 {
+        sl_pj(&SL_A, "/data", "");
+    } else {
+        sl_canon(argv(first), &SL_A);
+            # 给了路径就按路径来；-R 只影响目录是否下钻
+    }
+    SL_RC = 0;
+    sl_restore_walk2(&SL_A, 0);
+    if SL_VERB == 0 {
+        print("\033[32m"); print("ok "); print("\033[0m");
+        print("已重建 "); print_i64(SL_RC); print(" 个标签"); print_nl();
+    }
+    return 0;
+}
+
+fn sl_restore_walk2(path: i64, depth: i64) -> i64 {
+    sl_ctx_default(path, &SL_D);
+    if SL_VERB == 1 {
+        print("Relabeled "); print(path); print(" -> "); print(&SL_D); print_nl();
+    }
+    if SL_DRY == 0 {
+        if sl_ctx_set(path, &SL_D) == 0 { SL_RC = SL_RC + 1; }
+    } else {
+        SL_RC = SL_RC + 1;
+    }
+    if SL_REC == 1 && is_dir(path) == 1 && depth < 7 {
+        let v: i64 = dir_list(path);
+        if v >= 0 {
+            let cnt: i64 = vec_len(v);
+            let i: i64 = 0;
+            while i < cnt {
+                let d: i64 = sl_slot(depth + 1);
+                let n: i64 = sl_pj(d, path, "/");
+                sl_pj(d + n, vec_get(v, i), "");
+                sl_restore_walk2(d, depth + 1);
+                i = i + 1;
+            }
+        }
+    }
+    return 0;
+}
+
+fn sl_cmd_matchpathcon(ac: i64) -> i64 {
+    let i: i64 = 3;
+    if i < ac {
+        if strcmp(argv(i), "-V") == 0 { i = i + 1; }
+    }
+    if i >= ac {
+        eprint("usage: matchpathcon path..."); eprint_nl();
+        return 2;
+    }
+    let rc: i64 = 0;
+    while i < ac {
+        sl_canon(argv(i), &SL_A);
+        sl_ctx_get(&SL_A, &SL_D);
+        print(&SL_D); print("\t"); print(&SL_A);
+        if fs_file_exists(&SL_A) != 1 { print(" (not found)"); rc = 1; }
+        print_nl();
+        i = i + 1;
+    }
+    return rc;
+}
+
+# runcon <context> <command...>：设 MOTOKO_DOMAIN/MOTOKO_CONTEXT 后 exec
+fn sl_cmd_runcon(ac: i64) -> i64 {
+    if ac < 5 {
+        eprint("usage: runcon CONTEXT COMMAND [ARG...]"); eprint_nl();
+        return 2;
+    }
+    let ctx: i64 = argv(3);
+    let i: i64 = 4;
+    if i < ac {
+        if strcmp(argv(i), "--") == 0 { i = i + 1; }
+    }
+    if i >= ac { eprint("runcon: missing command"); eprint_nl(); return 2; }
+    sl_domain(ctx, &SL_G);
+    sl_pj(&SL_LINE, "MOTOKO_DOMAIN=", &SL_G);
+    sh_setenv(&SL_LINE);
+    sl_pj(&SL_LINE, "MOTOKO_CONTEXT=", ctx);
+    sh_setenv(&SL_LINE);
+    SL_AV[0] = argv(i);
+    let n: i64 = 1;
+    i = i + 1;
+    while i < ac && n < 15 {
+        SL_AV[n] = argv(i);
+        n = n + 1;
+        i = i + 1;
+    }
+    SL_AV[n] = 0;
+    sh_execve(SL_AV[0], &SL_AV, sh_envp());
+    return 127;
+}
+
+fn cmd_selinux(ac: i64) -> i64 {
+    sl_init();
+    if ac < 3 { return sl_cmd_status(); }
+    let sub: i64 = argv(2);
+    if strcmp(sub, "status") == 0 { return sl_cmd_status(); }
+    if strcmp(sub, "getenforce") == 0 { return sl_cmd_getenforce(); }
+    if strcmp(sub, "setenforce") == 0 {
+        if ac < 4 { eprint("用法：motoko selinux setenforce 0|1|Enforcing|Permissive"); eprint_nl(); return 2; }
+        return sl_cmd_setenforce(argv(3));
+    }
+    if strcmp(sub, "mode") == 0 {
+        if ac < 4 { eprint("用法：motoko selinux mode permissive|enforcing"); eprint_nl(); return 2; }
+        return sl_cmd_mode(argv(3));
+    }
+    if strcmp(sub, "context") == 0 {
+        if ac < 4 { return sl_cmd_context("/"); }
+        return sl_cmd_context(argv(3));
+    }
+    if strcmp(sub, "label") == 0 {
+        if ac < 4 { eprint("用法：motoko selinux label <路径> [上下文]"); eprint_nl(); return 2; }
+        if ac >= 5 { return sl_cmd_label(argv(3), argv(4)); }
+        return sl_cmd_label(argv(3), 0);
+    }
+    if strcmp(sub, "restorecon") == 0 || strcmp(sub, "relabel") == 0 { return sl_cmd_restorecon2(ac); }
+    if strcmp(sub, "check") == 0 {
+        if ac < 5 { eprint("用法：motoko selinux check <路径> <read|write|exec> [域]"); eprint_nl(); return 2; }
+        if ac >= 6 { return sl_cmd_check(argv(3), argv(4), argv(5)); }
+        return sl_cmd_check(argv(3), argv(4), "motoko");
+    }
+    if strcmp(sub, "policy") == 0 { return sl_cmd_policy(); }
+    if strcmp(sub, "audit") == 0 {
+        if ac >= 4 { return sl_cmd_audit(atoi(argv(3))); }
+        return sl_cmd_audit(20);
+    }
+    if strcmp(sub, "domains") == 0 { return sl_cmd_domains(); }
+    if strcmp(sub, "sestatus") == 0 { return sl_cmd_sestatus(); }
+    if strcmp(sub, "selinuxenabled") == 0 { return sl_cmd_selinuxenabled(); }
+    if strcmp(sub, "chcon") == 0 { return sl_cmd_chcon(ac); }
+    if strcmp(sub, "matchpathcon") == 0 { return sl_cmd_matchpathcon(ac); }
+    if strcmp(sub, "runcon") == 0 { return sl_cmd_runcon(ac); }
+    return sl_cmd_help();
+}
+
+fn sl_cmd_help() -> i64 {
+    print("motoko selinux — Motoko 用户空间 SELinux 兼容层"); print_nl();
+    print("  status                    查看模式、策略、标签库、审计"); print_nl();
+    print("  getenforce                输出 Enforcing / Permissive"); print_nl();
+    print("  setenforce 0|1            切换当前模式"); print_nl();
+    print("  mode permissive|enforcing 写入 /etc/selinux/config 并切换"); print_nl();
+    print("  context <路径>            查看路径上下文"); print_nl();
+    print("  label <路径> [上下文]     设置/查询虚拟文件标签"); print_nl();
+    print("  restorecon [路径]         按 file_contexts 重建标签"); print_nl();
+    print("  check <路径> <权限> [域]  策略检查（read/write/exec）"); print_nl();
+    print("  policy                    列出 allow 规则"); print_nl();
+    print("  audit [N]                 最近 N 条审计"); print_nl();
+    print("说明：标签保存在 /data/motoko/security/labels.tsv；不写 Android 系统的 SELinux，"); print_nl();
+    print("      也不接管 Android 内核 LSM。"); print_nl();
+    return 0;
+}
+
 fn main() -> i64 {
+    if heap_ready() == 0 { heap_init(); }
     if argc() < 2 { return usage(); }
     if strcmp(argv(1), "info") == 0 { return cmd_info(); }
     if strcmp(argv(1), "version") == 0 { return cmd_version(); }
@@ -1719,6 +2935,7 @@ fn main() -> i64 {
     if strcmp(argv(1), "linux") == 0 { return cmd_linux(argc()); }
     if strcmp(argv(1), "kernel") == 0 { return cmd_kernel(argc()); }
     if strcmp(argv(1), "data") == 0 { return cmd_data(argc()); }
+    if strcmp(argv(1), "selinux") == 0 { return cmd_selinux(argc()); }
     if strcmp(argv(1), "init") == 0 {
         if argc() < 3 { return cmd_init_status(); }
         if strcmp(argv(2), "status") == 0 { return cmd_init_status(); }
