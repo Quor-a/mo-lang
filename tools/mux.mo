@@ -272,6 +272,7 @@ let WN: [8] i64 = 0;
 let LOADED: [8] i64 = 0;
 let QUIET: [8] i64 = 0;
 let QUITF: [8] i64 = 0;
+let FG: [8] i64 = 0;
 let SAVEC: [8] i64 = 0;
 let PN: [8] i64 = 0;          # pane 数量 1..4
 let FMT: [8] i64 = 0;         # 分屏方向 1 竖 / 2 横
@@ -279,9 +280,9 @@ let RC: [16] i64 = 0;          # 每 pane 起始列
 let RR: [16] i64 = 0;          # 每 pane 起始行
 let RW: [16] i64 = 0;          # 每 pane 宽
 let RH: [16] i64 = 0;          # 每 pane 高
-let GR: [8] i64 = 0;          # 按 slot = pane*2 + 屏
-let GC: [8] i64 = 0;
-let GATTR: [8] i64 = 0;
+let GR: [16] i64 = 0;         # 按 slot = pane*2 + 屏（16 slot）
+let GC: [16] i64 = 0;
+let GATTR: [16] i64 = 0;
 let GCOLS: [16] i64 = 0;
 let GROWS: [16] i64 = 0;
 let SPLIT: [8] i64 = 0;
@@ -1400,6 +1401,39 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
         }
         store8(&WTITLE + ww * 32 + tq, 0);
         store64(&DIRTY, 1);
+    } else if s_starts(&cmd, "MOUSE ") == 1 {
+        let a1: [16] byte = 0;
+        let a2: [16] byte = 0;
+        let a3: [16] byte = 0;
+        tok(&cmd + 6, 0, &a1);
+        tok(&cmd + 6, 1, &a2);
+        tok(&cmd + 6, 2, &a3);
+        let mb2: i64 = atoi(&a1);
+        let mx2: i64 = atoi(&a2);
+        let my2: i64 = atoi(&a3);
+        let hit: i64 = 0 - 1;
+        let q9: i64 = 0;
+        while q9 < load64(&PN + ww * 8) {
+            let pi9: i64 = p0 + q9;
+            let r09: i64 = load64(&RR + pi9 * 8);
+            let c09: i64 = load64(&RC + pi9 * 8);
+            let rw9: i64 = load64(&RW + pi9 * 8);
+            let rh9: i64 = load64(&RH + pi9 * 8);
+            if my2 - 1 >= r09 && my2 - 1 < r09 + rh9 && mx2 - 1 >= c09 && mx2 - 1 < c09 + rw9 { hit = q9; }
+            q9 = q9 + 1;
+        }
+        if hit >= 0 { store64(&FOC + ww * 8, hit); }
+        let fp9: i64 = p0 + load64(&FOC + ww * 8);
+        if mb2 == 64 {
+            let nv9: i64 = load64(&VIEW + fp9 * 8) + 3;
+            if nv9 > load64(&HC + fp9 * 8) { nv9 = load64(&HC + fp9 * 8); }
+            store64(&VIEW + fp9 * 8, nv9);
+        } else if mb2 == 65 {
+            let nv8: i64 = load64(&VIEW + fp9 * 8) - 3;
+            if nv8 < 0 { nv8 = 0; }
+            store64(&VIEW + fp9 * 8, nv8);
+        }
+        store64(&DIRTY, 1);
     } else if streq(&cmd, "QUIT") == 1 {
         store64(&QUITF, 1);
         cwrite(c, "Q\n", 2);
@@ -1707,15 +1741,71 @@ fn handle_ctrl(fd: i64, ch: i64) -> i64 {
     return 0;
 }
 
-fn cmd_attach(name: i64) -> i64 {
+fn split_semi(src: i64, oa: i64, ob: i64, oc: i64) -> i64 {
+    let i: i64 = 0;
+    let part: i64 = 0;
+    let q: i64 = 0;
+    store8(oa, 0); store8(ob, 0); store8(oc, 0);
+    while load8(src + i) != 0 {
+        let ch: i64 = load8(src + i);
+        if ch == 59 {
+            part = part + 1;
+            q = 0;
+        } else {
+            if part == 0 { store8(oa + q, ch); store8(oa + q + 1, 0); }
+            else if part == 1 { store8(ob + q, ch); store8(ob + q + 1, 0); }
+            else { store8(oc + q, ch); store8(oc + q + 1, 0); }
+            q = q + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ignore_hup() -> i64 {
+    let act: [32] byte = 0;
+    store64(&act, 1);
+    store64(&act + 8, 0);
+    store64(&act + 16, 0);
+    store64(&act + 24, 0);
+    return syscall(13, 1, &act, 0, 8, 0, 0);
+}
+
+fn cmd_attach(name: i64, ro: i64) -> i64 {
     let sp: [128] byte = 0;
     mux_path(name, &sp);
     let fd: i64 = unix_socket();
     if fd < 0 { return 1; }
-    if un_connect(fd, &sp) < 0 { print("没有这个会话："); print(name); print("\n"); return 1; }
+    if un_connect(fd, &sp) < 0 {
+        print("mux: 会话 ");
+        print(name);
+        print(" 的 server 未运行（proot 每条 exec 会收走进程）。\n");
+        print("mux: 无头操作：mux capture-pane -p -t ");
+        print(name);
+        print("  /  mux send-keys -t ");
+        print(name);
+        print(" 'cmd' Enter\n");
+        print("mux: 常驻：在持久终端里跑 mux serve ");
+        print(name);
+        print(" 或 mux new-session -d -s ");
+        print(name);
+        print("\n");
+        cclose(fd);
+        return 1;
+    }
     let sv: [64] byte = 0;
-    term_raw(0, &sv);
-    cwrite(1, "\x1b[2J\x1b[H", 7);
+    let trm: i64 = term_raw(0, &sv);
+    if trm < 0 {
+        print("mux: attach 需要真实 TTY（当前 fd0 不是终端，terminal_exec 就属于这种）。\n");
+        print("mux: 已保持连接但不进入交互；建议改用：mux capture-pane -p -t ");
+        print(name);
+        print("  /  mux send-keys -t ");
+        print(name);
+        print(" 'cmd' Enter\n");
+        cclose(fd);
+        return 2;
+    }
+    cwrite(1, "\x1b[2J\x1b[H\x1b[?1000h\x1b[?1006h", 23);
     set_nonblock(0);
     set_nonblock(fd);
     let prefix: i64 = 0;
@@ -1776,12 +1866,46 @@ fn cmd_attach(name: i64) -> i64 {
                 }
             }
         }
-        let k: i64 = cread(0, &GB2, 256);
+        let k: i64 = 0;
+        if ro == 0 { k = cread(0, &GB2, 256); }
         if k > 0 {
             let i2: i64 = 0;
             while i2 < k {
                 let ch: i64 = load8(&GB2 + i2);
-                if prefix == 1 {
+                let msk: i64 = 0;
+                if ch == 27 && i2 + 4 < k && load8(&GB2 + i2 + 1) == 91 && load8(&GB2 + i2 + 2) == 60 {
+                    let mj: i64 = i2 + 3;
+                    while mj < k && load8(&GB2 + mj) != 77 && load8(&GB2 + mj) != 109 { mj = mj + 1; }
+                    if mj < k {
+                        let mb: [48] byte = 0;
+                        let mq: i64 = 0;
+                        let mk: i64 = i2 + 3;
+                        while mk < mj && mq < 47 {
+                            store8(&mb + mq, load8(&GB2 + mk));
+                            mq = mq + 1;
+                            mk = mk + 1;
+                        }
+                        store8(&mb + mq, 0);
+                        let ma: [16] byte = 0;
+                        let mcx: [16] byte = 0;
+                        let mcy: [16] byte = 0;
+                        split_semi(&mb, &ma, &mcx, &mcy);
+                        let mc2: [48] byte = 0;
+                        store8(&mc2, RS);
+                        strcpy(&mc2 + 1, "MOUSE ");
+                        cat_num(&mc2, atoi(&ma));
+                        strcat(&mc2, " ");
+                        cat_num(&mc2, atoi(&mcx));
+                        strcat(&mc2, " ");
+                        cat_num(&mc2, atoi(&mcy));
+                        strcat(&mc2, "\n");
+                        cwrite(fd, &mc2, slen(&mc2));
+                        i2 = mj + 1;
+                        msk = 1;
+                    }
+                }
+                if msk == 1 {
+                } else if prefix == 1 {
                     prefix = 0;
                     if ch == 44 {
                         rnm = 1;
@@ -1795,7 +1919,7 @@ fn cmd_attach(name: i64) -> i64 {
                     } else {
                         let rc: i64 = handle_ctrl(fd, ch);
                         if rc == 1 {
-                            cwrite(1, "\x1b[2J\x1b[H", 7);
+                            cwrite(1, "\x1b[?1000l\x1b[?1006l\x1b[2J\x1b[H", 23);
                             term_restore(0, &sv);
                             print("[已分离]\n");
                             return 0;
@@ -1912,7 +2036,8 @@ fn cmd_new(name: i64) -> i64 {
     if load64(&COLS) < 2 { store64(&COLS, 80); }
     set_split_size();
     reg_add(name);
-    let pid: i64 = syscall(SN_FORK, 0, 0, 0, 0, 0, 0);
+    let pid: i64 = 0;
+    if load64(&FG) == 0 { pid = syscall(SN_FORK, 0, 0, 0, 0, 0, 0); }
     if pid > 0 {
         if load64(&QUIET) == 0 {
             print("会话 ");
@@ -1921,12 +2046,25 @@ fn cmd_new(name: i64) -> i64 {
         }
         return 0;
     }
-    syscall(SN_SETSID, 0, 0, 0, 0, 0, 0);
-    cclose(1);
-    cclose(2);
+    if load64(&FG) == 0 {
+        syscall(SN_SETSID, 0, 0, 0, 0, 0, 0);
+        cclose(1);
+        cclose(2);
+    }
     write_pid_file(name, syscall(SN_GETPID, 0, 0, 0, 0, 0, 0));
+    if load64(&FG) == 1 {
+        print("mux: server 前台运行（Ctrl-c 结束）：");
+        print(name);
+        print("\n");
+    }
     session_loop(fd);
     return 0;
+}
+
+fn cmd_serve(name: i64) -> i64 {
+    store64(&FG, 1);
+    ignore_hup();
+    return cmd_new(name);
 }
 
 fn lstrace(m: i64) -> i64 {
@@ -2219,8 +2357,17 @@ fn main() -> i64 {
         return cmd_new(argv(2));
     }
     if streq(argv(1), "attach") == 1 {
-        if argc() < 3 { return usage(); }
-        return cmd_attach(argv(2));
+        let ifs: i64 = 0;
+        let nmx: [64] byte = 0;
+        store8(&nmx, 0);
+        let i9: i64 = 2;
+        while i9 < argc() {
+            if streq(argv(i9), "-r") == 1 { ifs = 1; }
+            else if load8(&nmx) == 0 { strcpy(&nmx, argv(i9)); }
+            i9 = i9 + 1;
+        }
+        if load8(&nmx) == 0 { return usage(); }
+        return cmd_attach(&nmx, ifs);
     }
     if streq(argv(1), "ls") == 1 { return cmd_ls(); }
     if streq(argv(1), "kill") == 1 {
@@ -2228,6 +2375,20 @@ fn main() -> i64 {
         return cmd_kill(argv(2));
     }
     if streq(argv(1), "run") == 1 { return cmd_run(); }
+    if streq(argv(1), "serve") == 1 {
+        if argc() < 3 { return usage(); }
+        return cmd_serve(argv(2));
+    }
+    if streq(argv(1), "start-server") == 1 {
+        let nms: [64] byte = 0;
+        strcpy(&nms, "0");
+        let i8: i64 = 2;
+        while i8 < argc() {
+            if streq(argv(i8), "-s") == 1 { i8 = i8 + 1; strcpy(&nms, argv(i8)); }
+            i8 = i8 + 1;
+        }
+        return cmd_serve(&nms);
+    }
     if streq(argv(1), "capture") == 1 {
         if argc() < 3 { return usage(); }
         if argc() > 4 && streq(argv(3), "-p") == 1 { return cmd_capture(argv(2), atoi(argv(4)) - 1); }
@@ -2252,7 +2413,7 @@ fn main() -> i64 {
             i2 = i2 + 1;
         }
         if det == 1 { return cmd_new(&nm); }
-        return cmd_attach(&nm);
+        return cmd_attach(&nm, 0);
     }
     if streq(argv(1), "send-keys") == 1 {
         let nm2: [64] byte = 0;
