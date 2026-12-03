@@ -1440,6 +1440,26 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
                 store64(&DIRTY, 1);
             }
         }
+    } else if s_starts(&cmd, "SETSZ ") == 1 {
+        let pz: i64 = &cmd + 6;
+        let rz: i64 = atoi(pz);
+        let kz: i64 = 0;
+        let spz: i64 = 0 - 1;
+        let stz: i64 = 0;
+        while stz == 0 {
+            let cz: i64 = load8(pz + kz);
+            if cz == 0 { stz = 1; } else {
+                if cz == 32 { spz = kz; stz = 1; } else { kz = kz + 1; }
+            }
+        }
+        let ccz: i64 = 0;
+        if spz >= 0 { ccz = atoi(pz + spz + 1); }
+        if rz >= 2 && ccz >= 2 && rz <= 300 && ccz <= 500 {
+            store64(&ROWS, rz);
+            store64(&COLS, ccz);
+            set_split_size();
+            store64(&DIRTY, 1);
+        }
     } else if s_starts(&cmd, "SETFMT ") == 1 {
         let v9: i64 = atoi(&cmd + 7);
         if v9 == 0 || v9 == 1 {
@@ -3316,6 +3336,46 @@ fn main() -> i64 {
         let wsw: i64 = 0;
         if TW >= 0 { wsw = TW; }
         return ctl_swap(&nmsw, wsw, pas, pbs);
+    }
+    if streq(argv(1), "resize-window") == 1 || streq(argv(1), "resizew") == 1 {
+        let nmw: [64] byte = 0;
+        strcpy(&nmw, "0");
+        let rzw: i64 = -1;
+        let cxw: i64 = -1;
+        let jw2: i64 = 2;
+        while jw2 < argc() {
+            if streq(argv(jw2), "-t") == 1 && jw2 + 1 < argc() {
+                jw2 = jw2 + 1;
+                parse_target(argv(jw2));
+                if load8(&TGT) != 0 { strcpy(&nmw, &TGT); }
+                if TW < 0 { TW = 0; }
+            } else {
+                if streq(argv(jw2), "-x") == 1 && jw2 + 1 < argc() {
+                    jw2 = jw2 + 1;
+                    cxw = atoi(argv(jw2));
+                } else {
+                    if streq(argv(jw2), "-y") == 1 && jw2 + 1 < argc() {
+                        jw2 = jw2 + 1;
+                        rzw = atoi(argv(jw2));
+                    }
+                }
+            }
+            jw2 = jw2 + 1;
+        }
+        if rzw < 2 || cxw < 2 { print("mux: resize-window 需要 -x 列 -y 行（最小值 2）\n"); return 1; }
+        let fdw: i64 = ctl_open(&nmw);
+        if fdw < 0 { return 1; }
+        if TW >= 0 { ctl_line(fdw, "SELW", TW); sleep_ms(200); }
+        let bw2: [64] byte = 0;
+        store8(&bw2, RS);
+        strcpy(&bw2 + 1, "SETSZ ");
+        cat_num(&bw2, rzw);
+        strcat(&bw2, " ");
+        cat_num(&bw2, cxw);
+        strcat(&bw2, "\n");
+        cwrite(fdw, &bw2, slen(&bw2));
+        sleep_ms(400);
+        return ctl_close(fdw);
     }
     if streq(argv(1), "select-layout") == 1 {
         let nml: [64] byte = 0;
