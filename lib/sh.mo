@@ -89,7 +89,11 @@ fn sh_envp() -> i64 { return &SH_ENV; }
 fn sh_setenv(kv: i64) -> i64 {
     let i: i64 = 0;
     while i < SH_NENV {
-        if streq(SH_ENV[i], kv) == 1 { return 0; }
+        # SH_ENV 是全局指针数组，初值全 0 —— 直接 streq(NULL, kv) 会
+        # 解引用空指针（fork 出来的子进程里第一个 setenv 就 SIGSEGV，11）。
+        if SH_ENV[i] != 0 {
+            if streq(SH_ENV[i], kv) == 1 { return 0; }
+        }
         i = i + 1;
     }
     if SH_NENV < 63 {
