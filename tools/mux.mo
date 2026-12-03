@@ -2871,6 +2871,83 @@ fn send_keys(name: i64, text: i64, wsel: i64, psel: i64) -> i64 {
     return 0;
 }
 
+fn pid_alive2(pid: i64) -> i64 {
+    let pb2: [32] byte = 0;
+    strcpy(&pb2, "/proc/");
+    cat_num(&pb2, pid);
+    let fd2: i64 = syscall(SN_OPEN, &pb2, 0, 0, 0, 0, 0);
+    if fd2 >= 0 { cclose(fd2); return 1; }
+    return 0;
+}
+
+fn file_exists(p: i64) -> i64 {
+    let fd: i64 = syscall(SN_OPEN, p, 0, 0, 0, 0, 0);
+    if fd >= 0 { cclose(fd); return 1; }
+    return 0;
+}
+
+fn cmd_rename(oldn: i64, newn: i64) -> i64 {
+    let np: [128] byte = 0;
+    state_path(newn, &np);
+    if file_exists(&np) == 1 {
+        print("mux: 目标会话已存在 "); print(newn); print("\n"); return 1;
+    }
+    let op: [128] byte = 0;
+    state_path(oldn, &op);
+    if file_exists(&op) == 0 {
+        print("mux: 没有会话 "); print(oldn); print("\n"); return 1;
+    }
+    # 有 server 在跑就先让它落盘并退出，避免它继续写旧名字的 state
+    let sp2: [128] byte = 0;
+    mux_path(oldn, &sp2);
+    let sf: i64 = unix_socket();
+    if sf >= 0 {
+        if un_connect(sf, &sp2) == 0 {
+            send_cmd(sf, "SAVE\n"); sleep_ms(500);
+            send_cmd(sf, "QUIT\n"); sleep_ms(1000);
+        }
+        cclose(sf);
+    }
+    # server 还没退（还占着 sock/pid）就别改名，避免两套文件互相踩
+    let pp2: [128] byte = 0;
+    pid_path(oldn, &pp2);
+    let pv: i64 = 0 - 1;
+    let pf: i64 = syscall(SN_OPEN, &pp2, 0, 0, 0, 0, 0);
+    if pf >= 0 {
+        let pbuf: [32] byte = 0;
+        let pn2: i64 = rd_full(pf, &pbuf, 24);
+        cclose(pf);
+        if pn2 > 0 { pv = atoi(&pbuf); }
+    }
+    if pv > 0 {
+        if pid_alive2(pv) == 1 {
+            print("mux: 会话 "); print(oldn); print(" 的 server 还活着（pid=");
+            print_i64(pv); print("），先 mux kill-session -t "); print(oldn); print(" 再改名\n");
+            return 1;
+        }
+    }
+    # 三个文件逐个改（不存在的跳过）
+    let a1: [128] byte = 0; state_path(oldn, &a1);
+    let b1: [128] byte = 0; state_path(newn, &b1);
+    if file_exists(&a1) == 1 { syscall(82, &a1, &b1, 0, 0, 0, 0); }
+    let a2: [128] byte = 0; pid_path(oldn, &a2);
+    let b2: [128] byte = 0; pid_path(newn, &b2);
+    if file_exists(&a2) == 1 { syscall(82, &a2, &b2, 0, 0, 0, 0); }
+    let a3: [128] byte = 0; mux_path(oldn, &a3);
+    let b3: [128] byte = 0; mux_path(newn, &b3);
+    if file_exists(&a3) == 1 { syscall(82, &a3, &b3, 0, 0, 0, 0); }
+    # 清掉旧名字残留的 sock（server 异常退出/改名竞态时可能留下；不影响新名）
+    let olds: [128] byte = 0;
+    mux_path(oldn, &olds);
+    if file_exists(&olds) == 1 { syscall(SN_UNLINK, &olds, 0, 0, 0, 0, 0); }
+    # 注册表：先删旧名，再按新 state 重新登记
+    reg_del(oldn);
+    strcpy(&SESSNAME, newn);
+    if state_load() == 1 { reg_add(newn); }
+    print("mux: 会话 "); print(oldn); print(" → "); print(newn); print("\n");
+    return 0;
+}
+
 fn cmd_sh(name: i64, text: i64) -> i64 {
     let nb: [512] byte = 0;
     let i: i64 = 0;
@@ -3091,6 +3168,24 @@ fn main() -> i64 {
             j4 = j4 + 1;
         }
         return cmd_exists(&nm4);
+    }
+    if streq(argv(1), "rename-session") == 1 || streq(argv(1), "rename") == 1 {
+        let nmr: [64] byte = 0;
+        strcpy(&nmr, "0");
+        let newr: [64] byte = 0;
+        let jr: i64 = 2;
+        while jr < argc() {
+            if streq(argv(jr), "-t") == 1 && jr + 1 < argc() {
+                jr = jr + 1;
+                parse_target(argv(jr));
+                if load8(&TGT) != 0 { strcpy(&nmr, &TGT); } else { strcpy(&nmr, argv(jr)); }
+            } else {
+                strcpy(&newr, argv(jr));
+            }
+            jr = jr + 1;
+        }
+        if load8(&newr) == 0 { return usage(); }
+        return cmd_rename(&nmr, &newr);
     }
     if streq(argv(1), "kill-session") == 1 {
         let nm5: [64] byte = 0;
