@@ -8792,6 +8792,7 @@ fn emit_header() -> i64 {
         line("  case 9:  return syscall(222,a,b,c,d,e,f);");
         line("  case 11: return syscall(215,a,b,c,d,e,f);");
         line("  case 12: return syscall(214,a,b,c,d,e,f);");
+        line("  case 13: return syscall(134,a,b,c,d,e,f);");
         line("  case 16: return syscall(29,a,b,c,d,e,f);");
         line("  case 35: return syscall(101,a,b,0,0,0,0);");
         line("  case 49: return syscall(200,a,b,c,0,0,0);");

@@ -270,6 +270,8 @@ let WTITLE: [128] byte = 0;
 let W: [8] i64 = 0;
 let WN: [8] i64 = 0;
 let LOADED: [8] i64 = 0;
+let QUIET: [8] i64 = 0;
+let QUITF: [8] i64 = 0;
 let SAVEC: [8] i64 = 0;
 let PN: [8] i64 = 0;          # pane 数量 1..4
 let FMT: [8] i64 = 0;         # 分屏方向 1 竖 / 2 横
@@ -1087,9 +1089,16 @@ fn state_save() -> i64 {
     state_path(&SESSNAME, &sp);
     let fd: i64 = syscall(SN_OPEN, &sp, 577, 420, 0, 0, 0);
     if fd < 0 { return -1; }
-    let m: [1216] byte = 0;
+    let m: [1280] byte = 0;
     meta_build(&m);
-    wr_full(fd, &m, 1200);
+    let wx0: i64 = load64(&W);
+    let gq: i64 = 0;
+    while gq < 4 {
+        store64(&m + 1200 + gq * 8, load64(&GCOLS + (wx0 * 4 + gq) * 8));
+        store64(&m + 1232 + gq * 8, load64(&GROWS + (wx0 * 4 + gq) * 8));
+        gq = gq + 1;
+    }
+    wr_full(fd, &m, 1264);
     wr_full(fd, &GRID, 1048576);
     wr_full(fd, &HIST, 2097152);
     cclose(fd);
@@ -1101,8 +1110,9 @@ fn state_load() -> i64 {
     state_path(&SESSNAME, &sp);
     let fd: i64 = syscall(SN_OPEN, &sp, 0, 0, 0, 0, 0);
     if fd < 0 { return 0; }
-    let m: [1216] byte = 0;
+    let m: [1280] byte = 0;
     if rd_full(fd, &m, 1200) < 1200 { cclose(fd); return 0; }
+    let more: i64 = rd_full(fd, &m + 1200, 64);
     if load64(&m) != 1296397140 { cclose(fd); return 0; }
     let wn: i64 = load64(&m + 8);
     if wn < 1 { wn = 1; }
@@ -1143,6 +1153,15 @@ fn state_load() -> i64 {
     while k < 128 {
         store8(&WTITLE + k, load8(&m + 1048 + k));
         k = k + 1;
+    }
+    if more == 64 {
+        let wx1: i64 = load64(&W);
+        k = 0;
+        while k < 4 {
+            store64(&GCOLS + (wx1 * 4 + k) * 8, load64(&m + 1200 + k * 8));
+            store64(&GROWS + (wx1 * 4 + k) * 8, load64(&m + 1232 + k * 8));
+            k = k + 1;
+        }
     }
     rd_full(fd, &GRID, 1048576);
     rd_full(fd, &HIST, 2097152);
@@ -1381,6 +1400,12 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
         }
         store8(&WTITLE + ww * 32 + tq, 0);
         store64(&DIRTY, 1);
+    } else if streq(&cmd, "QUIT") == 1 {
+        store64(&QUITF, 1);
+        cwrite(c, "Q\n", 2);
+    } else if streq(&cmd, "SAVE") == 1 {
+        state_save();
+        cwrite(c, "S\n", 2);
     } else if streq(&cmd, "INFO") == 1 {
         let ib: [128] byte = 0;
         strcpy(&ib, "I ");
@@ -1441,6 +1466,24 @@ fn dbg(s: i64) -> i64 {
     return 0;
 }
 
+fn pump_panes() -> i64 {
+    let ww: i64 = load64(&W);
+    let p0: i64 = ww * 4;
+    let np: i64 = load64(&PN + ww * 8);
+    let i: i64 = p0;
+    while i < p0 + np {
+        if load64(&PM + i * 8) > 0 {
+            let n: i64 = cread(load64(&PM + i * 8), &GB, 4096);
+            if n > 0 {
+                feed(i, &GB, n);
+                store64(&DIRTY, 1);
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
 fn serve(c: i64) -> i64 {
     set_nonblock(c);
     store64(&ROWS, 24);
@@ -1459,17 +1502,7 @@ fn serve(c: i64) -> i64 {
         let ww: i64 = load64(&W);
         let p0: i64 = ww * 4;
         let np: i64 = load64(&PN + ww * 8);
-        let i: i64 = p0;
-        while i < p0 + np {
-            if load64(&PM + i * 8) > 0 {
-                let n: i64 = cread(load64(&PM + i * 8), &GB, 4096);
-                if n > 0 {
-                    feed(i, &GB, n);
-                    store64(&DIRTY, 1);
-                }
-            }
-            i = i + 1;
-        }
+        pump_panes();
         let k: i64 = cread(c, &GB2, 256);
         if k == 0 { return 0; }
         if k > 0 {
@@ -1481,6 +1514,7 @@ fn serve(c: i64) -> i64 {
             }
             handle_input(c);
         }
+        if load64(&QUITF) == 1 { return 2; }
         if load64(&DIRTY) == 1 {
             render(c);
             store64(&DIRTY, 0);
@@ -1497,12 +1531,24 @@ fn serve(c: i64) -> i64 {
 }
 
 fn session_loop(lfd: i64) -> i64 {
+    set_nonblock(lfd);
     while 1 {
         let c: i64 = syscall(SN_ACCEPT, lfd, 0, 0, 0, 0, 0);
-        if c < 0 { sleep_ms(20); continue; }
-        serve(c);
+        if c < 0 {
+            store64(&SAVEC, load64(&SAVEC) + 1);
+            if load64(&SAVEC) > 400 {
+                store64(&SAVEC, 0);
+                state_save();
+                reg_add(&SESSNAME);
+            }
+            sleep_ms(8);
+            continue;
+        }
+        store64(&SAVEC, 0);
+        let r1: i64 = serve(c);
         state_save();
         cclose(c);
+        if r1 == 2 { syscall(SN_EXIT, 0, 0, 0, 0, 0, 0); }
     }
     return 0;
 }
@@ -1862,12 +1908,17 @@ fn cmd_new(name: i64) -> i64 {
         }
         wk = wk + 1;
     }
+    if load64(&ROWS) < 2 { store64(&ROWS, 24); }
+    if load64(&COLS) < 2 { store64(&COLS, 80); }
+    set_split_size();
     reg_add(name);
     let pid: i64 = syscall(SN_FORK, 0, 0, 0, 0, 0, 0);
     if pid > 0 {
-        print("会话 ");
-        print(name);
-        print(" 已启动\n");
+        if load64(&QUIET) == 0 {
+            print("会话 ");
+            print(name);
+            print(" 已启动\n");
+        }
         return 0;
     }
     syscall(SN_SETSID, 0, 0, 0, 0, 0, 0);
@@ -1950,12 +2001,218 @@ fn cmd_run() -> i64 {
     return 0;
 }
 
-fn usage() -> i64 {
-    print("用法：mux new <名> | attach <名> | ls | kill <名> | run\n");
+# ---------- 无头 capture / send（跨进程可用）----------
+let CAPB: [2048] byte = 0;
+
+fn gtxt(p: i64, r: i64, w: i64) -> i64 {
+    let cols: i64 = load64(&GCOLS + p * 8);
+    let c: i64 = 0;
+    let q: i64 = 0;
+    while c < w {
+        let cw: i64 = 1;
+        let b0: i64 = 32;
+        let b1: i64 = 0;
+        let b2: i64 = 0;
+        if c < cols {
+            cw = load8(&GRID + gcell(p, r, c));
+            b0 = load8(&GRID + gcell(p, r, c) + 1);
+            b1 = load8(&GRID + gcell(p, r, c) + 2);
+            b2 = load8(&GRID + gcell(p, r, c) + 3);
+        }
+        if cw == 0 {
+            if b0 == 0 && q < 2000 { store8(&CAPB + q, 32); q = q + 1; }
+            c = c + 1;
+        } else {
+            if b0 < 32 { b0 = 32; b1 = 0; b2 = 0; cw = 1; }
+            if q < 2000 { store8(&CAPB + q, b0); q = q + 1; }
+            if b1 > 0 && q < 2000 { store8(&CAPB + q, b1); q = q + 1; }
+            if b2 > 0 && q < 2000 { store8(&CAPB + q, b2); q = q + 1; }
+            c = c + cw;
+        }
+    }
+    let tr: i64 = 1;
+    while tr == 1 && q > 0 {
+        if load8(&CAPB + q - 1) == 32 { q = q - 1; } else { tr = 0; }
+    }
+    store8(&CAPB + q, 0);
+    if q > 0 { print(&CAPB); }
+    print("\n");
+    return 0;
+}
+
+fn sayn(n: i64) -> i64 {
+    let b: [32] byte = 0;
+    cat_num(&b, n);
+    print(&b);
+    return 0;
+}
+
+fn cmd_capture(name: i64, only: i64) -> i64 {
+    strcpy(&SESSNAME, name);
+    if state_load() == 0 {
+        print("mux: 没有会话 "); print(name); print("\n");
+        return 1;
+    }
+    let ww: i64 = load64(&W);
+    let p0: i64 = ww * 4;
+    let pn: i64 = load64(&PN + ww * 8);
+    let p: i64 = 0;
+    while p < pn {
+        if only < 0 || only == p {
+            if pn > 1 { print("--- pane "); sayn(p + 1); print(" ---\n"); }
+            let r: i64 = 0;
+            let gr: i64 = load64(&GROWS + (p0 + p) * 8);
+            while r < gr {
+                gtxt(p0 + p, r, load64(&GCOLS + (p0 + p) * 8));
+                r = r + 1;
+            }
+        }
+        p = p + 1;
+    }
+    return 0;
+}
+
+fn headless_start(name: i64) -> i64 {
+    let sp: [128] byte = 0;
+    mux_path(name, &sp);
+    let fd: i64 = unix_socket();
+    if fd >= 0 {
+        let r: i64 = un_connect(fd, &sp);
+        cclose(fd);
+        if r == 0 { return 0; }
+    }
+    store64(&QUIET, 1);
+    cmd_new(name);
+    sleep_ms(400);
     return 1;
 }
 
+fn send_cmd(c: i64, t: i64) -> i64 {
+    let b: [64] byte = 0;
+    store8(&b, RS);
+    strcpy(&b + 1, t);
+    cwrite(c, &b, slen(&b));
+    return 0;
+}
+
+fn flush_state(name: i64) -> i64 {
+    let sp: [128] byte = 0;
+    mux_path(name, &sp);
+    let fd: i64 = unix_socket();
+    if fd < 0 { return 1; }
+    if un_connect(fd, &sp) < 0 { return 1; }
+    send_cmd(fd, "SAVE\n");
+    sleep_ms(450);
+    cclose(fd);
+    return 0;
+}
+
+fn send_keys(name: i64, text: i64) -> i64 {
+    let st0: i64 = headless_start(name);
+    let sp: [128] byte = 0;
+    mux_path(name, &sp);
+    let fd: i64 = unix_socket();
+    if fd < 0 { return 1; }
+    if un_connect(fd, &sp) < 0 { print("mux: 连接失败\n"); return 1; }
+    if st0 == 1 { sleep_ms(900); }
+    let i: i64 = 0;
+    while load8(text + i) != 0 {
+        let b: [64] byte = 0;
+        store8(&b, RS);
+        strcpy(&b + 1, "K ");
+        cat_num(&b, load8(text + i));
+        strcat(&b, "\n");
+        cwrite(fd, &b, slen(&b));
+        i = i + 1;
+        sleep_ms(3);
+    }
+    sleep_ms(900);
+    send_cmd(fd, "SAVE\n");
+    sleep_ms(400);
+    if st0 == 1 {
+        send_cmd(fd, "QUIT\n");
+        sleep_ms(400);
+    }
+    cclose(fd);
+    return 0;
+}
+
+fn cmd_sh(name: i64, text: i64) -> i64 {
+    let nb: [512] byte = 0;
+    let i: i64 = 0;
+    while load8(text + i) != 0 && i < 400 {
+        store8(&nb + i, load8(text + i));
+        i = i + 1;
+    }
+    store8(&nb + i, 13);
+    store8(&nb + i + 1, 0);
+    send_keys(name, &nb);
+    sleep_ms(600);
+    return cmd_capture(name, -1);
+}
+
+fn key_code(s: i64) -> i64 {
+    if streq(s, "Enter") == 1 { return 13; }
+    if streq(s, "C-m") == 1 { return 13; }
+    if streq(s, "Return") == 1 { return 13; }
+    if streq(s, "C-c") == 1 { return 3; }
+    if streq(s, "C-d") == 1 { return 4; }
+    if streq(s, "Escape") == 1 { return 27; }
+    if streq(s, "Esc") == 1 { return 27; }
+    if streq(s, "Space") == 1 { return 32; }
+    if streq(s, "Tab") == 1 { return 9; }
+    if streq(s, "BSpace") == 1 { return 127; }
+    return 0;
+}
+
+fn cmd_sendkeys(name: i64, keys: i64, lit: i64) -> i64 {
+    let nb: [512] byte = 0;
+    let q: i64 = 0;
+    let i: i64 = 0;
+    while load8(keys + i) != 0 && q < 400 {
+        let ch: i64 = load8(keys + i);
+        if ch == 0 { i = i + 1; } else {
+            store8(&nb + q, ch);
+            q = q + 1;
+            i = i + 1;
+        }
+    }
+    return send_keys(name, &nb);
+}
+
+fn cmd_exists(name: i64) -> i64 {
+    let sp: [128] byte = 0;
+    mux_path(name, &sp);
+    let fd: i64 = unix_socket();
+    if fd >= 0 {
+        let r: i64 = un_connect(fd, &sp);
+        cclose(fd);
+        if r == 0 { return 0; }
+    }
+    let st: [128] byte = 0;
+    state_path(name, &st);
+    let f: i64 = syscall(SN_OPEN, &st, 0, 0, 0, 0, 0);
+    if f >= 0 { cclose(f); return 0; }
+    return 1;
+}
+
+fn usage() -> i64 {
+    print("用法：mux new <名> | attach <名> | ls | kill <名> | run | capture <名> [-p N] | send <名> <字串> | sh <名> <命令>\n");
+    print("tmux 兼容：new-session -d -s <名> | send-keys -t <名> <key..> | capture-pane -p -t <名> | list-sessions | has-session -t <名> | kill-session -t <名>\n");
+    return 1;
+}
+
+fn ignore_sigpipe() -> i64 {
+    let act: [32] byte = 0;
+    store64(&act, 1);
+    store64(&act + 8, 0);
+    store64(&act + 16, 0);
+    store64(&act + 24, 0);
+    return syscall(13, 13, &act, 0, 8, 0, 0);
+}
+
 fn main() -> i64 {
+    ignore_sigpipe();
     if argc() < 2 { return usage(); }
     if streq(argv(1), "new") == 1 {
         if argc() < 3 { return usage(); }
@@ -1971,5 +2228,132 @@ fn main() -> i64 {
         return cmd_kill(argv(2));
     }
     if streq(argv(1), "run") == 1 { return cmd_run(); }
+    if streq(argv(1), "capture") == 1 {
+        if argc() < 3 { return usage(); }
+        if argc() > 4 && streq(argv(3), "-p") == 1 { return cmd_capture(argv(2), atoi(argv(4)) - 1); }
+        return cmd_capture(argv(2), 0 - 1);
+    }
+    if streq(argv(1), "send") == 1 {
+        if argc() < 4 { return usage(); }
+        return send_keys(argv(2), argv(3));
+    }
+    if streq(argv(1), "sh") == 1 {
+        if argc() < 4 { return usage(); }
+        return cmd_sh(argv(2), argv(3));
+    }
+    if streq(argv(1), "new-session") == 1 {
+        let nm: [64] byte = 0;
+        strcpy(&nm, "0");
+        let det: i64 = 0;
+        let i2: i64 = 2;
+        while i2 < argc() {
+            if streq(argv(i2), "-s") == 1 { i2 = i2 + 1; strcpy(&nm, argv(i2)); }
+            else if streq(argv(i2), "-d") == 1 { det = 1; }
+            i2 = i2 + 1;
+        }
+        if det == 1 { return cmd_new(&nm); }
+        return cmd_attach(&nm);
+    }
+    if streq(argv(1), "send-keys") == 1 {
+        let nm2: [64] byte = 0;
+        strcpy(&nm2, "0");
+        let kb: [512] byte = 0;
+        let kq: i64 = 0;
+        let lit2: i64 = 0;
+        let j2: i64 = 2;
+        while j2 < argc() {
+            let a: i64 = argv(j2);
+            if streq(a, "-t") == 1 { j2 = j2 + 1; strcpy(&nm2, argv(j2)); }
+            else if streq(a, "-l") == 1 { lit2 = 1; }
+            else {
+                let kc: i64 = key_code(a);
+                if lit2 == 1 || kc == 0 {
+                    let t2: i64 = 0;
+                    while load8(a + t2) != 0 && kq < 400 {
+                        store8(&kb + kq, load8(a + t2)); kq = kq + 1; t2 = t2 + 1;
+                    }
+                } else if kq < 400 {
+                    store8(&kb + kq, kc); kq = kq + 1;
+                }
+            }
+            j2 = j2 + 1;
+        }
+        store8(&kb + kq, 0);
+        return send_keys(&nm2, &kb);
+    }
+    if streq(argv(1), "capture-pane") == 1 {
+        let nm3: [64] byte = 0;
+        strcpy(&nm3, "0");
+        let j3: i64 = 2;
+        while j3 < argc() {
+            if streq(argv(j3), "-t") == 1 { j3 = j3 + 1; strcpy(&nm3, argv(j3)); }
+            j3 = j3 + 1;
+        }
+        return cmd_capture(&nm3, -1);
+    }
+    if streq(argv(1), "list-sessions") == 1 { return cmd_ls(); }
+    if streq(argv(1), "has-session") == 1 {
+        let nm4: [64] byte = 0;
+        strcpy(&nm4, "0");
+        let j4: i64 = 2;
+        while j4 < argc() {
+            if streq(argv(j4), "-t") == 1 { j4 = j4 + 1; strcpy(&nm4, argv(j4)); }
+            j4 = j4 + 1;
+        }
+        return cmd_exists(&nm4);
+    }
+    if streq(argv(1), "kill-session") == 1 {
+        let nm5: [64] byte = 0;
+        strcpy(&nm5, "0");
+        let j5: i64 = 2;
+        while j5 < argc() {
+            if streq(argv(j5), "-t") == 1 { j5 = j5 + 1; strcpy(&nm5, argv(j5)); }
+            j5 = j5 + 1;
+        }
+        return cmd_kill(&nm5);
+    }
+    if streq(argv(1), "list-windows") == 1 {
+        let nm6: [64] byte = 0;
+        strcpy(&nm6, "0");
+        let j6: i64 = 2;
+        while j6 < argc() {
+            if streq(argv(j6), "-t") == 1 { j6 = j6 + 1; strcpy(&nm6, argv(j6)); }
+            j6 = j6 + 1;
+        }
+        strcpy(&SESSNAME, &nm6);
+        if state_load() == 0 { print("mux: 没有会话 ");
+            print(&nm6); print("\n"); return 1; }
+        let wx: i64 = 0;
+        while wx < load64(&WN) {
+            sayn(wx); print(": "); sayn(load64(&PN + wx * 8)); print(" panes");
+            if wx == load64(&W) { print(" (active)"); }
+            print("\n");
+            wx = wx + 1;
+        }
+        return 0;
+    }
+    if streq(argv(1), "list-panes") == 1 {
+        let nm7: [64] byte = 0;
+        strcpy(&nm7, "0");
+        let j7: i64 = 2;
+        while j7 < argc() {
+            if streq(argv(j7), "-t") == 1 { j7 = j7 + 1; strcpy(&nm7, argv(j7)); }
+            j7 = j7 + 1;
+        }
+        strcpy(&SESSNAME, &nm7);
+        if state_load() == 0 { print("mux: 没有会话 ");
+            print(&nm7); print("\n"); return 1; }
+        let ww7: i64 = load64(&W);
+        let pp7: i64 = 0;
+        while pp7 < load64(&PN + ww7 * 8) {
+            sayn(pp7); print(": ");
+            sayn(load64(&GCOLS + (ww7 * 4 + pp7) * 8)); print("x");
+            sayn(load64(&GROWS + (ww7 * 4 + pp7) * 8));
+            if pp7 == load64(&FOC + ww7 * 8) { print(" (active)"); }
+            print("\n");
+            pp7 = pp7 + 1;
+        }
+        return 0;
+    }
     return usage();
 }
