@@ -81,22 +81,40 @@ fn sh_getcwd() -> i64 {
 #
 # 墨语言没有 environ，所以自建一张 envp 表。
 # sh_setenv 只做"追加或替换"，够 shell 用。
-var SH_ENV: [64] i64 = 0;
+var SH_ENV: [512] i64 = 0;   # 64 太紧：继承父进程 environ 后就没位置放 HOME/PATH/SHELL
 var SH_NENV: i64 = 0;
 
 fn sh_envp() -> i64 { return &SH_ENV; }
 
+fn env_key_len(kv: i64) -> i64 {
+    let i: i64 = 0;
+    while load8(kv + i) != 0 && load8(kv + i) != 61 { i = i + 1; }
+    if load8(kv + i) == 61 { return i + 1; }
+    return i;
+}
+
+# 同名替换而不是"已有就跳过"：终端会话恢复环境（declare -x K=V）必须能覆盖旧值。
 fn sh_setenv(kv: i64) -> i64 {
+    let kl: i64 = env_key_len(kv);
     let i: i64 = 0;
     while i < SH_NENV {
         # SH_ENV 是全局指针数组，初值全 0 —— 直接 streq(NULL, kv) 会
         # 解引用空指针（fork 出来的子进程里第一个 setenv 就 SIGSEGV，11）。
         if SH_ENV[i] != 0 {
-            if streq(SH_ENV[i], kv) == 1 { return 0; }
+            let e: i64 = SH_ENV[i];
+            let k: i64 = 0;
+            let m: i64 = 1;
+            while k < kl {
+                if load8(e + k) != load8(kv + k) { m = 0; k = kl; } else { k = k + 1; }
+            }
+            if m == 1 {
+                store64(&SH_ENV + i * 8, str_dup(kv));
+                return i;
+            }
         }
         i = i + 1;
     }
-    if SH_NENV < 63 {
+    if SH_NENV < 511 {
         let d: i64 = str_dup(kv);
         store64(&SH_ENV + SH_NENV * 8, d);
         SH_NENV = SH_NENV + 1;
@@ -200,7 +218,10 @@ fn sh_split(line: i64, toks: i64) -> i64 {
                             i = i + 1;
                             while load8(line + i) != 39 {
                                 if load8(line + i) == 0 { break; }
-                                store8(&buf + j, load8(line + i));
+                                # 单引号里的 $ 不展开：$ 先存成 0x1F 占位，
+                                # expand_into 遇到占位再还原成 $（bash 语义）
+                                if load8(line + i) == 36 { store8(&buf + j, 31); }
+                                else { store8(&buf + j, load8(line + i)); }
                                 j = j + 1;
                                 i = i + 1;
                             }

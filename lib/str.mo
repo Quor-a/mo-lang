@@ -73,23 +73,25 @@ fn strcat_i64(dst: ptr, v: i64) -> i64 {
     # 于是 wc.mo / sort.mo 这些只 import str.mo 的示例全部编译失败
     #（第一版就是这么错的，回归从 126 掉到 121）。
     # 这里自己写一份十进制转换（无符号，符号单独处理）。
-    let buf: [24] byte = 0;
+    # 名字不能叫 buf：substr() 里有个堆指针也叫 buf，mo2x 的数组维度表按
+    # 名字记录，同名会让 heap 缓冲被套上 [24] 检查，长度 >= 24 直接 OOB 退出。
+    let nbuf: [24] byte = 0;
     let neg: i64 = 0;
     let x: i64 = v;
     if x < 0 { neg = 1; x = 0 - x; }
     let i: i64 = 22;
     if x == 0 {
-        store8(&buf + i, 48);
+        store8(&nbuf + i, 48);
         i = i - 1;
     } else {
         while x > 0 {
-            store8(&buf + i, 48 + (x - (x / 10) * 10));
+            store8(&nbuf + i, 48 + (x - (x / 10) * 10));
             i = i - 1;
             x = x / 10;
         }
     }
-    if neg == 1 { store8(&buf + i, 45); i = i - 1; }
-    strcat(dst, &buf + i + 1);
+    if neg == 1 { store8(&nbuf + i, 45); i = i - 1; }
+    strcat(dst, &nbuf + i + 1);
     return 0;
 }
 

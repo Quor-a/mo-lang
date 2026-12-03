@@ -29,10 +29,29 @@ fn show_status() -> i64 {
 fn builtin(n: i64) -> i64 {
     let a0: i64 = TOKS[0];
     if streq(a0, "exit") == 1 {
-        if n > 1 { print("bye\n"); }
-        sh_exit(0);
+        if n > 1 { sh_exit(atoi(TOKS[1])); }
+        sh_exit(LAST);
         return 1;
     }
+    if streq(a0, "export") == 1 {
+        if n > 1 {
+            if streq(TOKS[1], "-p") == 1 { dump_env(); LAST = 0; return 1; }
+            let i2: i64 = 1;
+            while i2 < n { sh_setenv(TOKS[i2]); i2 = i2 + 1; }
+        }
+        LAST = 0;
+        return 1;
+    }
+    if streq(a0, "declare") == 1 {
+        if n > 1 {
+            if streq(TOKS[1], "-f") == 1 { LAST = 0; return 1; }
+            if streq(TOKS[1], "-x") == 1 && n > 2 { sh_setenv(TOKS[2]); LAST = 0; return 1; }
+        }
+        LAST = 0;
+        return 1;
+    }
+    if streq(a0, "true") == 1 { LAST = 0; return 1; }
+    if streq(a0, "false") == 1 { LAST = 1; return 1; }
     if streq(a0, "help") == 1 {
         print("mosh -- a shell written in the Mo language\n");
         print("  builtins: help exit cd pwd echo env which status\n");
@@ -45,6 +64,11 @@ fn builtin(n: i64) -> i64 {
             if sh_chdir(TOKS[1]) < 0 { print("cd: failed\n"); LAST = 1; return 1; }
         } else {
             sh_chdir("/");
+        }
+        let cw: i64 = sh_getcwd();
+        if cw != 0 {
+            str_cat2(&PB, "PWD=", cw);
+            sh_setenv(&PB);
         }
         LAST = 0;
         return 1;
@@ -91,8 +115,8 @@ fn builtin(n: i64) -> i64 {
 
 # 按 * / ? 展开**最后一个**参数（够演示 glob 的实际用法）
 fn try_glob(n: i64) -> i64 {
-    let pat: i64 = TOKS[n - 1];
     if n < 1 { return n; }
+    let pat: i64 = TOKS[n - 1];
     let has: i64 = 0;
     let i: i64 = 0;
     while load8(pat + i) != 0 {
@@ -101,22 +125,53 @@ fn try_glob(n: i64) -> i64 {
         i = i + 1;
     }
     if has == 0 { return n; }
-    # dir.mo 是迭代式 API：dir_open → dir_next(name, ty) → dir_close，
-    # 状态在库内部，没有句柄概念。
-    let r0: i64 = dir_open(".");
+    # 拆目录：/tmp/mr.* → dir="/tmp" pat="mr.*"；mr.* → dir="."。
+    # 旧实现只 dir_open(".")，所以带斜杠的通配一律 no match。
+    let sl: i64 = 0 - 1;
+    let i2: i64 = 0;
+    while load8(pat + i2) != 0 {
+        if load8(pat + i2) == 47 { sl = i2; }
+        i2 = i2 + 1;
+    }
+    let dp: [512] byte = 0;
+    let pre: [512] byte = 0;
+    let haspre: i64 = 0;
+    let pn: i64 = pat;
+    if sl >= 0 {
+        memcpy(&dp, pat, sl);
+        store8(&dp + sl, 0);
+        if sl == 0 {
+            store8(&dp, 46);
+            store8(&dp + 1, 0);
+        } else {
+            memcpy(&pre, pat, sl + 1);
+            store8(&pre + sl + 1, 0);
+            haspre = 1;
+        }
+        pn = pat + sl + 1;
+    } else {
+        store8(&dp, 46);
+        store8(&dp + 1, 0);
+    }
+    let r0: i64 = dir_open(&dp);
     if r0 < 0 { return n; }
     let nm: [256] byte = 0;
     let tyv: [1] i64 = 0;
     let cnt: i64 = 0;
+    let hit: [512] byte = 0;
     while dir_next(&nm, &tyv) == 1 {
-        if fnmatch(pat, &nm) == 1 {
-            if cnt == 0 { store64(&TOKS + (n - 1) * 8, str_dup(&nm)); }
-            else {
-                if n < 63 {
-                    store64(&TOKS + n * 8, str_dup(&nm));
-                    n = n + 1;
-                }
+        if fnmatch(pn, &nm) == 1 {
+            if haspre == 1 {
+                let pl: i64 = strlen(&pre);
+                memcpy(&hit, &pre, pl);
+                let nl: i64 = strlen(&nm);
+                memcpy(&hit + pl, &nm, nl);
+                store8(&hit + pl + nl, 0);
+            } else {
+                memcpy(&hit, &nm, strlen(&nm) + 1);
             }
+            if cnt == 0 { store64(&TOKS + (n - 1) * 8, str_dup(&hit)); }
+            else { if n < 63 { store64(&TOKS + n * 8, str_dup(&hit)); n = n + 1; } }
             cnt = cnt + 1;
         }
     }
@@ -344,7 +399,11 @@ fn exec_bash(ac: i64) -> i64 {
 
 # ---------------------------------------------------------------- 变量展开
 # $? 与 $VAR。msh 自己维护环境表（SH_ENV），不依赖 libc 的 environ。
-var XB: [8192] byte = 0;
+var XB: [16384] byte = 0;
+var NB: [128] byte = 0;
+var AB: [512] byte = 0;
+var PB: [512] byte = 0;
+var DB: [1024] byte = 0;
 var XS: i64 = 0;
 
 fn put_i64(dst: i64, v: i64) -> i64 {
@@ -390,21 +449,111 @@ fn env_get(name: i64, dst: i64) -> i64 {
     return 0 - 1;
 }
 
+# 把 $VAR / $? 展开进 dst（可处理值中间出现的变量），返回写入长度
+fn expand_into(src: i64, dst: i64) -> i64 {
+    let n: i64 = strlen(src);
+    let i: i64 = 0;
+    let o: i64 = 0;
+    while i < n {
+        let c: i64 = load8(src + i);
+        if c == 31 {
+            store8(dst + o, 36);
+            o = o + 1;
+            i = i + 1;
+        } else if c == 36 {
+            if load8(src + i + 1) == 63 {
+                o = o + put_i64(dst + o, LAST);
+                i = i + 2;
+            } else {
+                let k: i64 = i + 1;
+                let go: i64 = 1;
+                while k < n && go == 1 {
+                    let cc: i64 = load8(src + k);
+                    if cc == 95 { k = k + 1; }
+                    else if cc >= 48 && cc <= 57 { k = k + 1; }
+                    else if cc >= 65 && cc <= 90 { k = k + 1; }
+                    else if cc >= 97 && cc <= 122 { k = k + 1; }
+                    else { go = 0; }
+                }
+                let q: i64 = 0;
+                while i + 1 + q < k { store8(&NB + q, load8(src + i + 1 + q)); q = q + 1; }
+                store8(&NB + q, 0);
+                let r: i64 = env_get(&NB, dst + o);
+                if r > 0 { o = o + r; }
+                i = k;
+            }
+        } else {
+            store8(dst + o, c);
+            o = o + 1;
+            i = i + 1;
+        }
+    }
+    store8(dst + o, 0);
+    return o;
+}
+
 fn sh_expand(n: i64) -> i64 {
     XS = 0;
     let i: i64 = 0;
     while i < n {
         let t: i64 = TOKS[i];
-        if load8(t) == 36 {
+        let has: i64 = 0;
+        let k: i64 = 0;
+        while load8(t + k) != 0 {
+            if load8(t + k) == 36 { has = 1; }
+            if load8(t + k) == 31 { has = 1; }
+            k = k + 1;
+        }
+        if has == 1 {
             let d: i64 = &XB + XS;
-            if load8(t + 1) == 63 { put_i64(d, LAST); }
-            else { env_get(t + 1, d); }
+            expand_into(t, d);
             store64(&TOKS + i * 8, d);
-            XS = XS + 96;
+            XS = XS + 256;
         }
         i = i + 1;
     }
     return n;
+}
+
+fn dump_env() -> i64 {
+    let i: i64 = 0;
+    while i < SH_NENV {
+        let e: i64 = SH_ENV[i];
+        if e != 0 {
+            let k: i64 = 0;
+            while load8(e + k) != 0 && load8(e + k) != 61 { k = k + 1; }
+            let o: i64 = 0;
+            let q: i64 = 0;
+            while q < 11 { store8(&DB + o, load8("declare -x " + q)); o = o + 1; q = q + 1; }
+            q = 0;
+            while q < k { store8(&DB + o, load8(e + q)); o = o + 1; q = q + 1; }
+            store8(&DB + o, 61); o = o + 1;
+            store8(&DB + o, 34); o = o + 1;
+            q = 0;
+            while load8(e + k + 1 + q) != 0 { store8(&DB + o, load8(e + k + 1 + q)); o = o + 1; q = q + 1; }
+            store8(&DB + o, 34); o = o + 1;
+            store8(&DB + o, 10); o = o + 1;
+            store8(&DB + o, 0);
+            print(&DB);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# NAME=VALUE?（不含路径、空格）——用于赋值语句识别
+fn is_assign(t: i64) -> i64 {
+    let i: i64 = 0;
+    while load8(t + i) != 0 {
+        let c: i64 = load8(t + i);
+        if c == 61 { if i > 0 { return 1; } return 0; }
+        if c == 47 { return 0; }
+        if c == 46 { return 0; }
+        if c == 32 { return 0; }
+        if c == 45 { return 0; }
+        i = i + 1;
+    }
+    return 0;
 }
 
 fn run_simple(line: i64) -> i64 {
@@ -441,9 +590,18 @@ fn run_simple(line: i64) -> i64 {
         return LAST;
     }
 
+    if is_assign(TOKS[0]) == 1 {
+        expand_into(TOKS[0], &AB);
+        sh_setenv(&AB);
+        LAST = 0;
+        return 0;
+    }
+
+    # 通配要在 builtin 之前展开：bash 里 `echo *.txt` 也会展开，参数由 shell 负责，
+    # 而 echo 是内建 —— 放后面等于内建永远看不到展开结果（真机口径）。
+    n = try_glob(n);
     if builtin(n) == 1 { return LAST; }
 
-    n = try_glob(n);
     LAST = sh_run(&TOKS);
     if LAST == 127 { print("msh: command not found\n"); }
     else { if LAST == 126 { print("msh: cannot exec\n"); } }
@@ -464,12 +622,76 @@ fn read_line(dst: i64, cap: i64) -> i64 {
     return i;
 }
 
+var SR: [16384] byte = 0;
+var EB: [16384] byte = 0;
+
+# 从 /proc/self/environ 继承父进程环境（proot 注入的 HOME/PATH/TERM/TMPDIR/
+# MOTOKO_* 都在里面）。msh 不链接 libc，拿不到 environ，只能自己读这块。
+fn env_bootstrap() -> i64 {
+    let fd: i64 = syscall(2, "/proc/self/environ", 0, 0, 0, 0);
+    if fd < 0 { return 0 - 1; }
+    let r: i64 = syscall(0, fd, &EB, 16000, 0, 0, 0);
+    syscall(3, fd, 0, 0, 0, 0, 0);
+    if r <= 0 { return 0 - 1; }
+    store8(&EB + r, 0);
+    let i: i64 = 0;
+    let st: i64 = 0;
+    while i <= r {
+        if load8(&EB + i) == 0 {
+            let hs: i64 = 0;
+            let q: i64 = st;
+            while q < i {
+                if load8(&EB + q) == 61 { hs = 1; }
+                q = q + 1;
+            }
+            if hs == 1 { sh_setenv(&EB + st); }
+            st = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# 多行命令串：终端信封会把多行一次性交给 -lc
+fn run_script(s: i64) -> i64 {
+    let i: i64 = 0;
+    let ls: i64 = s;
+    while 1 {
+        let c: i64 = load8(s + i);
+        if c == 10 || c == 0 {
+            store8(s + i, 0);
+            let t: i64 = trim(ls);
+            if load8(t) != 0 { run_line(t); }
+            if c == 0 { return LAST; }
+            ls = s + i + 1;
+        }
+        i = i + 1;
+    }
+    return LAST;
+}
+
+fn run_file(p: i64) -> i64 {
+    let fd: i64 = syscall(2, p, 0, 0, 0, 0);
+    if fd < 0 { print("msh: cannot open "); print(p); print_nl(); return 1; }
+    let n: i64 = syscall(0, fd, &SR, 16000, 0, 0, 0);
+    syscall(3, fd, 0, 0, 0, 0, 0);
+    if n <= 0 { return 1; }
+    store8(&SR + n, 0);
+    return run_script(&SR);
+}
+
 fn main() -> i64 {
     heap_init();
     SH_OUT = &OUT;
+    env_bootstrap();
     sh_setenv("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
     sh_setenv("HOME=/root");
     sh_setenv("SHELL=msh");
+    let cw0: i64 = sh_getcwd();
+    if cw0 != 0 {
+        str_cat2(&PB, "PWD=", cw0);
+        sh_setenv(&PB);
+    }
 
     # msh --bash [args]：显式进 bash 兼容模式（不是系统本体）
     if argc() > 1 {
@@ -477,8 +699,19 @@ fn main() -> i64 {
     }
 
     # msh -c "cmd"：脚本模式，直接把一整行交给同一套解析
+    if argc() == 2 {
+        if load8(argv(1)) != 45 { return run_file(argv(1)); }
+    }
+
     if argc() > 2 {
-        if streq(argv(1), "-c") == 1 { return run_line(argv(2)); }
+        if streq(argv(1), "-c") == 1 { return run_script(argv(2)); }
+        if streq(argv(1), "-lc") == 1 { login_env(); return run_script(argv(2)); }
+        if streq(argv(1), "-l") == 1 {
+            login_env();
+            if argc() > 3 {
+                if streq(argv(2), "-c") == 1 { return run_script(argv(3)); }
+            }
+        }
     }
 
     # 非交互：从 stdin 逐行执行（.sh 脚本走这条）

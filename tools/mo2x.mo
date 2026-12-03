@@ -8929,17 +8929,20 @@ fn emit_header() -> i64 {
         # 输出函数由后端提供（printf 版）。
         # 不用 syscall 是因为 WASI 没有 syscall() —— 照搬 io.mo 会链接失败。
         line("#include <stdio.h>");
-        line("static long long print_(const unsigned char* s){ return (long long)fputs((const char*)s, stdout); }");
-        line("static long long print_i64_(long long v){ return (long long)fprintf(stdout, \"%lld\", v); }");
-        line("static long long print_nl_(void){ return (long long)fputc('\\n', stdout); }");
-        line("static long long print_hex_(long long v){ return (long long)fprintf(stdout, \"%llx\", v); }");
+        # flush 一并做掉：stdio 默认行缓冲（tty）/全缓冲（管道）。不 flush 时
+        # shell 的 echo 会攒到进程退出才落盘，外部命令的输出反而先到 —— 顺序整个乱掉。
+        # 这是 msh 真机/回归实测抓到的：`echo A; printf B` 输出成 B A。
+        line("static long long print_(const unsigned char* s){ long long r=(long long)fputs((const char*)s, stdout); fflush(stdout); return r; }");
+        line("static long long print_i64_(long long v){ long long r=(long long)fprintf(stdout, \"%lld\", v); fflush(stdout); return r; }");
+        line("static long long print_nl_(void){ fputc('\\n', stdout); fflush(stdout); return 0; }");
+        line("static long long print_hex_(long long v){ long long r=(long long)fprintf(stdout, \"%llx\", v); fflush(stdout); return r; }");
         line("#define print print_");
         line("#define print_i64 print_i64_");
         line("#define print_nl print_nl_");
         line("#define print_hex print_hex_");
-        line("static long long eprint_(const unsigned char* s){ return (long long)fputs((const char*)s, stderr); }");
-        line("static long long eprint_i64_(long long v){ return (long long)fprintf(stderr, \"%lld\", v); }");
-        line("static long long eprint_nl_(void){ return (long long)fputc('\\n', stderr); }");
+        line("static long long eprint_(const unsigned char* s){ long long r=(long long)fputs((const char*)s, stderr); fflush(stderr); return r; }");
+        line("static long long eprint_i64_(long long v){ long long r=(long long)fprintf(stderr, \"%lld\", v); fflush(stderr); return r; }");
+        line("static long long eprint_nl_(void){ fputc('\\n', stderr); fflush(stderr); return 0; }");
         line("#define eprint eprint_");
         line("#define eprint_i64 eprint_i64_");
         line("#define eprint_nl eprint_nl_");
