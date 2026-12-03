@@ -1736,7 +1736,16 @@ fn session_loop(lfd: i64) -> i64 {
         let r1: i64 = serve(c);
         state_save();
         cclose(c);
-        if r1 == 2 { syscall(SN_EXIT, 0, 0, 0, 0, 0, 0); }
+        if r1 == 2 {
+            # QUIT：退出前把自家 sock/pid 清掉（否则 rename/重开时留垃圾，旧名还能被误判）
+            let spq: [128] byte = 0;
+            mux_path(&SESSNAME, &spq);
+            syscall(SN_UNLINK, &spq, 0, 0, 0, 0, 0);
+            let ppq: [128] byte = 0;
+            pid_path(&SESSNAME, &ppq);
+            syscall(SN_UNLINK, &ppq, 0, 0, 0, 0, 0);
+            syscall(SN_EXIT, 0, 0, 0, 0, 0, 0);
+        }
     }
     return 0;
 }
