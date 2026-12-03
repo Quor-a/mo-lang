@@ -25,8 +25,8 @@ var LNB: [256] byte = 0;      # 当前行
 var LL: i64 = 0;
 var CL: i64 = 0;
 var CI: i64 = 0;
-var SEGOFF: [3] i64 = 0;
-var SEGLEN: [3] i64 = 0;
+var SEGOFF: [4] i64 = 0;
+var SEGLEN: [4] i64 = 0;
 var ARGB: [4096] byte = 0;    # argv 字符串池
 var ALEN: i64 = 0;
 var APB: [128] i64 = 0;       # 每服务 8 个 argv 指针（0 结尾）
@@ -40,6 +40,11 @@ var SGEN: [16] i64 = 0;
 var SRC: [16] i64 = 0;        # 重启次数（上限 3）
 var WST: i64 = 0;
 var SACT: [16] i64 = 0;      # 1=应保持运行
+var SAFT: [16] i64 = 0;      # after= 依赖串在 ARGB 的偏移（逗号分隔）
+var SAFTL: [16] i64 = 0;     # 依赖串长度（0=无依赖）
+var SBN: [16] i64 = 0;       # 程序 basename 在 ARGB 的偏移
+var SBNL: [16] i64 = 0;      # basename 长度
+var SGO: [16] i64 = 0;       # 本轮是否已启动（依赖排序用）
 var RELOAD: i64 = 0;         # SIGHUP 置位
 var STOP: i64 = 0;           # SIGTERM/SIGINT 置位
 var CFP: i64 = 0;            # 当前服务表路径
@@ -97,6 +102,48 @@ fn read_line() -> i64 {
     return LL;
 }
 
+fn tok_eq(off: i64, len: i64, cand: i64) -> i64 {
+    let i: i64 = 0;
+    while i < len {
+        if load8(&ARGB + off + i) != load8(cand + i) { return 0; }
+        i = i + 1;
+    }
+    if load8(cand + len) != 0 { return 0; }
+    return 1;
+}
+
+fn deps_ok(i: i64) -> i64 {
+    let l: i64 = SAFTL[i];
+    if l <= 0 { return 1; }
+    let o: i64 = SAFT[i];
+    let st: i64 = 0;
+    while st < l {
+        let e: i64 = st;
+        let stop: i64 = 0;
+        while stop == 0 {
+            if e >= l { stop = 1; } else {
+                if load8(&ARGB + o + e) == 44 { stop = 1; } else { e = e + 1; }
+            }
+        }
+        let fl: i64 = e - st;
+        if fl > 0 {
+            let j: i64 = 0;
+            let found: i64 = 0 - 1;
+            while j < SN {
+                if fl == SBNL[j] {
+                    if tok_eq(o + st, fl, SBN[j]) == 1 { found = j; }
+                }
+                j = j + 1;
+            }
+            if found >= 0 {
+                if SGO[found] == 0 { return 0; }
+            }
+        }
+        st = e + 1;
+    }
+    return 1;
+}
+
 fn split_segs() -> i64 {
     let i: i64 = 0;
     let k: i64 = 0;
@@ -104,11 +151,12 @@ fn split_segs() -> i64 {
     SEGOFF[0] = 0; SEGLEN[0] = 0;
     SEGOFF[1] = 0; SEGLEN[1] = 0;
     SEGOFF[2] = 0; SEGLEN[2] = 0;
+    SEGOFF[3] = 0; SEGLEN[3] = 0;
     while i <= LL {
         let c: i64 = 124;      # 结尾当 '|'
         if i < LL { c = load8(&LNB + i); }
         if c == 124 {
-            if k < 3 {
+            if k < 4 {
                 SEGOFF[k] = st;
                 SEGLEN[k] = i - st;
                 st = i + 1;
@@ -212,6 +260,46 @@ fn load_conf_at(path: i64, base: i64) -> i64 {
                         let dl: i64 = seg_int(2);
                         if dl > 0 { SDLY[SN] = dl; }
                     }
+                    SAFTL[SN] = 0;
+                    if k > 3 {
+                        let o3: i64 = SEGOFF[3];
+                        let l3: i64 = SEGLEN[3];
+                        # 段可能带前导空格，先跳过
+                        let so3: i64 = o3;
+                        let sl3: i64 = l3;
+                        while sl3 > 0 {
+                            if is_sp(load8(&LNB + so3)) == 1 { so3 = so3 + 1; sl3 = sl3 - 1; } else { sl3 = 0 - 1; }
+                        }
+                        if sl3 == 0 - 1 {
+                            sl3 = l3 - (so3 - o3);
+                            # 前缀 after=（6 字节：a f t e r =）
+                            if sl3 > 6 {
+                                if load8(&LNB + so3) == 97 && load8(&LNB + so3 + 1) == 102 &&
+                                   load8(&LNB + so3 + 2) == 116 && load8(&LNB + so3 + 3) == 101 &&
+                                   load8(&LNB + so3 + 4) == 114 && load8(&LNB + so3 + 5) == 61 {
+                                    let rm: i64 = sl3 - 6;
+                                    SAFT[SN] = ALEN;
+                                    SAFTL[SN] = rm;
+                                    let q: i64 = 0;
+                                    while q < rm {
+                                        store8(&ARGB + ALEN, load8(&LNB + so3 + 6 + q));
+                                        ALEN = ALEN + 1;
+                                        q = q + 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    # basename：argv0 最后一个 '/' 之后
+                    let ao: i64 = SOFF[SN];      # 注意：SOFF 存的是绝对地址
+                    let ap: i64 = 0;
+                    let lb: i64 = ao;
+                    while load8(ao + ap) != 0 {
+                        if load8(ao + ap) == 47 { lb = ao + ap + 1; }
+                        ap = ap + 1;
+                    }
+                    SBN[SN] = lb;
+                    SBNL[SN] = ao + ap - lb;
                     SN = SN + 1;
                 }
             }
@@ -734,15 +822,32 @@ fn main() -> i64 {
     SACT[4] = 1; SACT[5] = 1; SACT[6] = 1; SACT[7] = 1;
     SACT[8] = 1; SACT[9] = 1; SACT[10] = 1; SACT[11] = 1;
     SACT[12] = 1; SACT[13] = 1; SACT[14] = 1; SACT[15] = 1;
-    let i: i64 = 0;
-    while i < n {
-        let p: i64 = svc_start(i);
-        print("[init] 启动 ");
-        print(SOFF[i]);
-        print(" pid=");
-        print_i64(p);
-        print_nl();
-        i = i + 1;
+    # 依赖排序启动：每轮只起依赖已就绪的服务，无进展则放弃（防环）
+    let q0: i64 = 0;
+    while q0 < 16 { SGO[q0] = 0; q0 = q0 + 1; }
+    let done0: i64 = 0;
+    let rd: i64 = 0;
+    while done0 < n {
+        let prog: i64 = 0;
+        let ix: i64 = 0;
+        while ix < n {
+            if SGO[ix] == 0 {
+                if deps_ok(ix) == 1 {
+                    let p: i64 = svc_start(ix);
+                    print("[init] 启动 ");
+                    print(SOFF[ix]);
+                    print(" pid=");
+                    print_i64(p);
+                    print_nl();
+                    SGO[ix] = 1;
+                    done0 = done0 + 1;
+                    prog = 1;
+                }
+            }
+            ix = ix + 1;
+        }
+        rd = rd + 1;
+        if prog == 0 { done0 = n; }     # 依赖成环或缺失：剩下的不阻塞启动流程
     }
     write_state();
     # init 常驻：服务全部退出也要待命（否则 PID1 一退，整个系统就停），只在 STOP 后收尾
