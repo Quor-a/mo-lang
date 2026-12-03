@@ -1179,7 +1179,8 @@ fn state_load() -> i64 {
         if load64(&PN + k * 8) < 1 { store64(&PN + k * 8, 1); }
         if load64(&PN + k * 8) > 4 { store64(&PN + k * 8, 4); }
         if load64(&FOC + k * 8) >= load64(&PN + k * 8) { store64(&FOC + k * 8, load64(&PN + k * 8) - 1); }
-        if load64(&FMT + k * 8) < 1 { store64(&FMT + k * 8, 1); }
+        if load64(&FMT + k * 8) < 0 { store64(&FMT + k * 8, 0); }
+        if load64(&FMT + k * 8) > 3 { store64(&FMT + k * 8, 0); }
         k = k + 1;
     }
     k = 0;
@@ -1262,6 +1263,16 @@ fn set_split_size() -> i64 {
             let w1: i64 = cols - 1 - w0;
             store64(&RR + p0 * 8, 0); store64(&RC + p0 * 8, 0); store64(&RW + p0 * 8, w0); store64(&RH + p0 * 8, h);
             store64(&RR + (p0 + 1) * 8, 0); store64(&RC + (p0 + 1) * 8, w0 + 1); store64(&RW + (p0 + 1) * 8, w1); store64(&RH + (p0 + 1) * 8, h);
+        } else if fmt == 2 {
+            let w0mv: i64 = cols * 3 / 5;
+            let w1mv: i64 = cols - 1 - w0mv;
+            store64(&RR + p0 * 8, 0); store64(&RC + p0 * 8, 0); store64(&RW + p0 * 8, w0mv); store64(&RH + p0 * 8, h);
+            store64(&RR + (p0 + 1) * 8, 0); store64(&RC + (p0 + 1) * 8, w0mv + 1); store64(&RW + (p0 + 1) * 8, w1mv); store64(&RH + (p0 + 1) * 8, h);
+        } else if fmt == 3 {
+            let h0mh: i64 = h * 3 / 5;
+            let h1mh: i64 = h - 1 - h0mh;
+            store64(&RR + p0 * 8, 0); store64(&RC + p0 * 8, 0); store64(&RW + p0 * 8, cols); store64(&RH + p0 * 8, h0mh);
+            store64(&RR + (p0 + 1) * 8, h0mh + 1); store64(&RC + (p0 + 1) * 8, 0); store64(&RW + (p0 + 1) * 8, cols); store64(&RH + (p0 + 1) * 8, h1mh);
         } else {
             let h0: i64 = (h - 1) / 2;
             let h1: i64 = h - 1 - h0;
@@ -1277,6 +1288,22 @@ fn set_split_size() -> i64 {
             store64(&RR + p0 * 8, 0); store64(&RC + p0 * 8, 0); store64(&RW + p0 * 8, w0b); store64(&RH + p0 * 8, h);
             store64(&RR + (p0 + 1) * 8, 0); store64(&RC + (p0 + 1) * 8, w0b + 1); store64(&RW + (p0 + 1) * 8, w1b); store64(&RH + (p0 + 1) * 8, h0b);
             store64(&RR + (p0 + 2) * 8, h0b + 1); store64(&RC + (p0 + 2) * 8, w0b + 1); store64(&RW + (p0 + 2) * 8, w1b); store64(&RH + (p0 + 2) * 8, h1b);
+        } else if fmt == 2 {
+            let w0m3: i64 = cols * 3 / 5;
+            let w1m3: i64 = cols - 1 - w0m3;
+            let h0m3: i64 = (h - 1) / 2;
+            let h1m3: i64 = h - 1 - h0m3;
+            store64(&RR + p0 * 8, 0); store64(&RC + p0 * 8, 0); store64(&RW + p0 * 8, w0m3); store64(&RH + p0 * 8, h);
+            store64(&RR + (p0 + 1) * 8, 0); store64(&RC + (p0 + 1) * 8, w0m3 + 1); store64(&RW + (p0 + 1) * 8, w1m3); store64(&RH + (p0 + 1) * 8, h0m3);
+            store64(&RR + (p0 + 2) * 8, h0m3 + 1); store64(&RC + (p0 + 2) * 8, w0m3 + 1); store64(&RW + (p0 + 2) * 8, w1m3); store64(&RH + (p0 + 2) * 8, h1m3);
+        } else if fmt == 3 {
+            let h0n3: i64 = h * 3 / 5;
+            let h1n3: i64 = h - 1 - h0n3;
+            let w0n3: i64 = cols / 2 - 1;
+            let w1n3: i64 = cols - 1 - w0n3;
+            store64(&RR + p0 * 8, 0); store64(&RC + p0 * 8, 0); store64(&RW + p0 * 8, cols); store64(&RH + p0 * 8, h0n3);
+            store64(&RR + (p0 + 1) * 8, h0n3 + 1); store64(&RC + (p0 + 1) * 8, 0); store64(&RW + (p0 + 1) * 8, w0n3); store64(&RH + (p0 + 1) * 8, h1n3);
+            store64(&RR + (p0 + 2) * 8, h0n3 + 1); store64(&RC + (p0 + 2) * 8, w0n3 + 1); store64(&RW + (p0 + 2) * 8, w1n3); store64(&RH + (p0 + 2) * 8, h1n3);
         } else {
             let h0c: i64 = h / 2 - 1;
             let h1c: i64 = h - 1 - h0c;
@@ -1462,7 +1489,7 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
         }
     } else if s_starts(&cmd, "SETFMT ") == 1 {
         let v9: i64 = atoi(&cmd + 7);
-        if v9 == 0 || v9 == 1 {
+        if v9 >= 0 && v9 <= 3 {
             store64(&FMT + ww * 8, v9);
             set_split_size();
             store64(&DIRTY, 1);
@@ -2790,6 +2817,8 @@ fn ctl(name: i64, req: i64, arg: i64) -> i64 {
     if fd < 0 { return 1; }
     ctl_line(fd, req, arg);
     sleep_ms(400);
+    send_cmd(fd, "SAVE\n");
+    sleep_ms(250);
     return ctl_close(fd);
 }
 
@@ -2807,6 +2836,8 @@ fn ctl_swap(name: i64, w: i64, a: i64, b: i64) -> i64 {
     strcat(&bs, "\n");
     cwrite(fd, &bs, slen(&bs));
     sleep_ms(400);
+    send_cmd(fd, "SAVE\n");
+    sleep_ms(250);
     return ctl_close(fd);
 }
 
@@ -2817,6 +2848,8 @@ fn ctl2(name: i64, r1: i64, a1: i64, r2: i64, a2: i64) -> i64 {
     sleep_ms(250);
     ctl_line(fd, r2, a2);
     sleep_ms(400);
+    send_cmd(fd, "SAVE\n");
+    sleep_ms(250);
     return ctl_close(fd);
 }
 
@@ -3375,6 +3408,8 @@ fn main() -> i64 {
         strcat(&bw2, "\n");
         cwrite(fdw, &bw2, slen(&bw2));
         sleep_ms(400);
+        send_cmd(fdw, "SAVE\n");
+        sleep_ms(250);
         return ctl_close(fdw);
     }
     if streq(argv(1), "select-layout") == 1 {
@@ -3394,8 +3429,10 @@ fn main() -> i64 {
                 fmtl = 0;
             } else if streq(argv(jl), "tiled") == 1 {
                 fmtl = 0;
-            } else if streq(argv(jl), "main-vertical") == 1 || streq(argv(jl), "main-horizontal") == 1 {
-                print("mux: 暂不支持 main-* 布局（只有 even-h/v 与 tiled）\n"); return 1;
+            } else if streq(argv(jl), "main-vertical") == 1 || streq(argv(jl), "mainv") == 1 {
+                fmtl = 2;
+            } else if streq(argv(jl), "main-horizontal") == 1 || streq(argv(jl), "mainh") == 1 {
+                fmtl = 3;
             }
             jl = jl + 1;
         }
@@ -3424,7 +3461,12 @@ fn main() -> i64 {
             let gcw: i64 = load64(&GCOLS + fwx * 8);
             let grw: i64 = load64(&GROWS + fwx * 8);
             if gcw > 0 { sayn(gcw); print("x"); sayn(grw); } else { print("--"); }
-            if load64(&FMT + wx * 8) == 1 { print(" 左右"); } else { print(" 上下"); }
+            let fmw: i64 = load64(&FMT + wx * 8);
+            if fmw == 1 { print(" 左右"); } else {
+                if fmw == 2 { print(" 主竖"); } else {
+                    if fmw == 3 { print(" 主横"); } else { print(" 上下"); }
+                }
+            }
             if wx == load64(&W) { print(" (active)"); }
             print("\n");
             wx = wx + 1;
