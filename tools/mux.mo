@@ -1424,6 +1424,13 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
             set_split_size();
             store64(&DIRTY, 1);
         }
+    } else if s_starts(&cmd, "SETFMT ") == 1 {
+        let v9: i64 = atoi(&cmd + 7);
+        if v9 == 0 || v9 == 1 {
+            store64(&FMT + ww * 8, v9);
+            set_split_size();
+            store64(&DIRTY, 1);
+        }
     } else if s_starts(&cmd, "SELW ") == 1 {
         let v: i64 = atoi(&cmd + 5);
         let wn9: i64 = load64(&WN);
@@ -3131,12 +3138,41 @@ fn main() -> i64 {
         if TW >= 0 { return ctl2(&nmp, "SELW", TW, "SELP", TP); }
         return ctl(&nmp, "SELP", TP);
     }
+    if streq(argv(1), "select-layout") == 1 {
+        let nml: [64] byte = 0;
+        strcpy(&nml, "0");
+        let fmtl: i64 = 0;
+        let jl: i64 = 2;
+        while jl < argc() {
+            if streq(argv(jl), "-t") == 1 && jl + 1 < argc() {
+                jl = jl + 1;
+                parse_target(argv(jl));
+                if load8(&TGT) != 0 { strcpy(&nml, &TGT); }
+                if TW < 0 { TW = 0; }
+            } else if streq(argv(jl), "even-horizontal") == 1 || streq(argv(jl), "evenh") == 1 {
+                fmtl = 1;
+            } else if streq(argv(jl), "even-vertical") == 1 || streq(argv(jl), "evenv") == 1 {
+                fmtl = 0;
+            } else if streq(argv(jl), "tiled") == 1 {
+                fmtl = 0;
+            } else if streq(argv(jl), "main-vertical") == 1 || streq(argv(jl), "main-horizontal") == 1 {
+                print("mux: 暂不支持 main-* 布局（只有 even-h/v 与 tiled）\n"); return 1;
+            }
+            jl = jl + 1;
+        }
+        if TW >= 0 { return ctl2(&nml, "SELW", TW, "SETFMT", fmtl); }
+        return ctl(&nml, "SETFMT", fmtl);
+    }
     if streq(argv(1), "list-windows") == 1 {
         let nm6: [64] byte = 0;
         strcpy(&nm6, "0");
         let j6: i64 = 2;
         while j6 < argc() {
-            if streq(argv(j6), "-t") == 1 { j6 = j6 + 1; strcpy(&nm6, argv(j6)); }
+            if streq(argv(j6), "-t") == 1 && j6 + 1 < argc() {
+                j6 = j6 + 1;
+                parse_target(argv(j6));
+                if load8(&TGT) != 0 { strcpy(&nm6, &TGT); }
+            }
             j6 = j6 + 1;
         }
         strcpy(&SESSNAME, &nm6);
@@ -3156,13 +3192,19 @@ fn main() -> i64 {
         strcpy(&nm7, "0");
         let j7: i64 = 2;
         while j7 < argc() {
-            if streq(argv(j7), "-t") == 1 { j7 = j7 + 1; strcpy(&nm7, argv(j7)); }
+            if streq(argv(j7), "-t") == 1 && j7 + 1 < argc() {
+                j7 = j7 + 1;
+                parse_target(argv(j7));
+                if load8(&TGT) != 0 { strcpy(&nm7, &TGT); }
+            }
             j7 = j7 + 1;
         }
         strcpy(&SESSNAME, &nm7);
         if state_load() == 0 { print("mux: 没有会话 ");
             print(&nm7); print("\n"); return 1; }
         let ww7: i64 = load64(&W);
+        if TW >= 0 { ww7 = TW; }
+        if ww7 >= load64(&WN) { ww7 = load64(&W); }
         let pp7: i64 = 0;
         while pp7 < load64(&PN + ww7 * 8) {
             sayn(pp7); print(": ");
