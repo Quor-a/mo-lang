@@ -18,6 +18,7 @@ import "mem.mo";
 import "fs.mo";
 import "thread.mo";
 import "sh.mo";
+import "cstd.mo";
 
 var CFB: [2048] byte = 0;     # conf 正文
 var LNB: [256] byte = 0;      # 当前行
@@ -38,7 +39,16 @@ var SDLY: [16] i64 = 0;
 var SGEN: [16] i64 = 0;
 var SRC: [16] i64 = 0;        # 重启次数（上限 3）
 var WST: i64 = 0;
-var SACT: [16] i64 = 0;      # 1=应保持运行             # wait4 status（必须全局：局部会被优化掉）
+var SACT: [16] i64 = 0;      # 1=应保持运行
+var RELOAD: i64 = 0;         # SIGHUP 置位
+var STOP: i64 = 0;           # SIGTERM/SIGINT 置位
+var CFP: i64 = 0;            # 当前服务表路径
+var SBUF: [1024] byte = 0;   # 状态文件内容（/var/run/motoko/sv.tsv）
+var SL: i64 = 0;
+var LP: [160] byte = 0;
+var LOGD: i64 = 0;          # 日志根（/var/log/motoko 或回退 /tmp/motoko）
+var STATP: i64 = 0;         # 状态文件路径      # 日志路径
+var NB: [24] byte = 0;             # wait4 status（必须全局：局部会被优化掉）
 
 fn is_sp(c: i64) -> i64 {
     if c == 32 { return 1; }
@@ -208,6 +218,12 @@ fn load_conf(path: i64) -> i64 {
 fn svc_start(i: i64) -> i64 {
     let r: i64 = sh_fork();
     if r == 0 {
+        let lg: i64 = open_log(i);
+        if lg >= 0 {
+            syscall(33, lg, 1, 0, 0, 0, 0);
+            syscall(33, lg, 2, 0, 0, 0, 0);
+            syscall(3, lg, 0, 0, 0, 0, 0);
+        }
         let ap: i64 = &APB + i * 64;
         sh_setenv("PATH=/usr/local/bin:/usr/bin:/bin");
         sh_setenv("HOME=/root");
@@ -242,6 +258,163 @@ fn svc_start_keep(i: i64) -> i64 {
     return 0;
 }
 
+fn on_hup() -> i64 { RELOAD = 1; return 0; }
+
+fn on_term() -> i64 { STOP = 1; return 0; }
+
+fn mkdirs() -> i64 {
+    syscall(83, "/var/log", 493, 0, 0, 0, 0);
+    syscall(83, "/var/log/motoko", 493, 0, 0, 0, 0);
+    syscall(83, "/var/run", 493, 0, 0, 0, 0);
+    syscall(83, "/var/run/motoko", 493, 0, 0, 0, 0);
+    return 0;
+}
+
+fn sadd(s: i64) -> i64 {
+    let i: i64 = 0;
+    while 1 {
+        let c: i64 = load8(s + i);
+        if c == 0 { return 0; }
+        if SL < 1000 {
+            store8(&SBUF + SL, c);
+            SL = SL + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn napp(v: i64) -> i64 {
+    let n: i64 = 0;
+    let x: i64 = v;
+    if x < 0 {
+        if SL < 1000 { store8(&SBUF + SL, 45); SL = SL + 1; }
+        x = 0 - x;
+    }
+    if x == 0 {
+        if SL < 1000 { store8(&SBUF + SL, 48); SL = SL + 1; }
+        return 0;
+    }
+    while x > 0 {
+        store8(&NB + n, 48 + (x % 10));
+        n = n + 1;
+        x = x / 10;
+    }
+    while n > 0 {
+        n = n - 1;
+        if SL < 1000 { store8(&SBUF + SL, load8(&NB + n)); SL = SL + 1; }
+    }
+    return 0;
+}
+
+fn log_path(i: i64) -> i64 {
+    let j: i64 = 0;
+    while load8(LOGD + j) != 0 {
+        store8(&LP + j, load8(LOGD + j));
+        j = j + 1;
+    }
+    store8(&LP + j, 47);
+    store8(&LP + j + 1, 115);
+    store8(&LP + j + 2, 118);
+    j = j + 3;
+    let n: i64 = 0;
+    let x: i64 = i;
+    if x == 0 {
+        store8(&LP + j, 48);
+        j = j + 1;
+    } else {
+        while x > 0 {
+            store8(&NB + n, 48 + (x % 10));
+            n = n + 1;
+            x = x / 10;
+        }
+        while n > 0 {
+            n = n - 1;
+            store8(&LP + j, load8(&NB + n));
+            j = j + 1;
+        }
+    }
+    store8(&LP + j, 46);
+    store8(&LP + j + 1, 108);
+    store8(&LP + j + 2, 111);
+    store8(&LP + j + 3, 103);
+    store8(&LP + j + 4, 0);
+    return &LP;
+}
+
+fn open_log(i: i64) -> i64 {
+    let lp: i64 = log_path(i);
+    return fopen(lp, 1089, 420);      # O_WRONLY|O_CREAT|O_APPEND, 0644
+}
+
+fn write_state() -> i64 {
+    SL = 0;
+    let i: i64 = 0;
+    while i < SN {
+        napp(i);
+        sadd("\t");
+        napp(SPID[i]);
+        sadd("\t");
+        napp(SGEN[i]);
+        sadd("\t");
+        if SACT[i] == 1 { sadd("run"); } else { sadd("off"); }
+        sadd("\t");
+        sadd(SOFF[i]);
+        sadd("\n");
+        i = i + 1;
+    }
+    let fd: i64 = fopen(STATP, 577, 420);   # O_WRONLY|O_CREAT|O_TRUNC
+    if fd >= 0 {
+        fwrite(fd, &SBUF, SL);
+        fclose(fd);
+    }
+    return 0;
+}
+
+fn stop_all() -> i64 {
+    let i: i64 = 0;
+    while i < SN {
+        if SACT[i] == 1 { syscall(62, SPID[i], 15, 0, 0, 0, 0); }
+        i = i + 1;
+    }
+    let t: i64 = 0;
+    while t < 20 {
+        let pid: i64 = syscall(61, 0 - 1, &WST, 1, 0, 0, 0);
+        if pid > 0 { t = t + 1; } else {
+            # 0 = 还有存货但没退出：睡 100ms 再等（最多 2 秒），<0 = ECHILD 直接收尾
+            if pid == 0 { usleep(100000); t = t + 1; } else { t = 20; }
+        }
+    }
+    i = 0;
+    while i < SN {
+        if SACT[i] == 1 { syscall(62, SPID[i], 9, 0, 0, 0, 0); SACT[i] = 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn reload_all() -> i64 {
+    print("[init] SIGHUP：冷重载（全停 → 重新读表 → 全起）\n");
+    stop_all();
+    let n: i64 = load_conf(CFP);
+    let i: i64 = 0;
+    while i < 16 {
+        SACT[i] = 0;
+        SGEN[i] = 0;
+        SRC[i] = 0;
+        SPID[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        SACT[i] = 1;
+        svc_start(i);
+        i = i + 1;
+    }
+    write_state();
+    return 0;
+}
+
 fn nactive() -> i64 {
     let i: i64 = 0;
     let n: i64 = 0;
@@ -263,8 +436,25 @@ fn find_pid(pid: i64) -> i64 {
 
 fn main() -> i64 {
     heap_init();
+    mkdirs();
+    LOGD = "/var/log/motoko";
+    STATP = "/var/run/motoko/sv.tsv";
+    let probe: i64 = fopen("/var/log/motoko/.probe", 577, 420);
+    if probe < 0 {
+        # 非 root 或只读 /var：回退到 /tmp，但仍按同一套格式写，便于真机对比
+        syscall(83, "/tmp/motoko", 493, 0, 0, 0, 0);
+        LOGD = "/tmp/motoko";
+        STATP = "/tmp/motoko-sv.tsv";
+    } else {
+        fclose(probe);
+        fs_rm("/var/log/motoko/.probe");
+    }
+    signal(1, &on_hup);
+    signal(15, &on_term);
+    signal(2, &on_term);
     let cp: i64 = "/etc/motoko/services.conf";
     if argc() > 1 { cp = argv(1); }
+    CFP = cp;
     let n: i64 = load_conf(cp);
     print("[init] conf=");
     print(cp);
@@ -274,7 +464,9 @@ fn main() -> i64 {
     if n == 0 {
         # init 是常驻角色：无服务表也要活着（否则调用方会当成"init 退出了"）。
         print("[init] 无服务表，空闲待命\n");
-        while 1 { usleep(1000000); }
+        while STOP == 0 { usleep(1000000); }
+        print("[init] 收到停止信号，退出\n");
+        return 0;
     }
     SACT[0] = 1; SACT[1] = 1; SACT[2] = 1; SACT[3] = 1;
     SACT[4] = 1; SACT[5] = 1; SACT[6] = 1; SACT[7] = 1;
@@ -290,9 +482,15 @@ fn main() -> i64 {
         print_nl();
         i = i + 1;
     }
+    write_state();
     while nactive() > 0 {
         # 阻塞 wait4(-1)：init 的常态是"睡在 wait 上，子进程退出即醒"。
         let pid: i64 = syscall(61, 0 - 1, &WST, 0, 0, 0, 0);
+        if pid == 0 - 4 {
+            # 信号打断 wait：先看停，再看重载，都不是就重试
+            if STOP == 1 { let q: i64 = 0; while q < 16 { SACT[q] = 0; q = q + 1; } }
+            if RELOAD == 1 { RELOAD = 0; reload_all(); }
+        } else {
         if pid > 0 {
             let k: i64 = find_pid(pid);
             if k >= 0 {
@@ -309,6 +507,7 @@ fn main() -> i64 {
                 print(" gen=");
                 print_i64(SGEN[k]);
                 print_nl();
+                write_state();
                 if SPOL[k] == 1 {
                     svc_start_keep(k);
                 } else {
@@ -321,6 +520,7 @@ fn main() -> i64 {
             }
         } else {
             if pid < 0 { return 0 - 1; }
+        }
         }
     }
     # 收尾：把还活着的子进程杀掉（v1 不区分信号策略）

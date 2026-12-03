@@ -260,10 +260,14 @@ fn exit(code: i64) -> i64 {
 # signal(sig, handler) —— handler 传函数地址。
 # 墨语言目前**没有函数指针类型**，所以只能传 0(SIG_DFL) 或 1(SIG_IGN)。
 # 注册真正的自定义处理函数要等语言支持函数指针，这里如实标注限制。
+# rt_sigaction 的第二个参数是 struct sigaction*，不是处理函数地址。
+# 过去直接传 handler 等于"没注册"（默认动作照旧：SIGHUP 直接杀进程）。
+# 交给 C 后端的 mo_sig_setup（libc sigaction，负责结构布局与 x86_64 restorer）；
+# freestanding 后端返回 -1。
+extern fn mo_sig_setup(sig: i64, handler: i64) -> i64;
+
 fn signal(sig: i64, handler: i64) -> i64 {
-        # asm-generic 的 rt_sigaction 多一个 sigsetsize 实参（x86 只要 3 个），
-    # 缺了内核返回 -EINVAL —— 补 sizeof(sigset_t)=8。
-    return syscall(13, sig, handler, 0, 8);
+    return mo_sig_setup(sig, handler);
 }
 
 fn raise(sig: i64) -> i64 {
