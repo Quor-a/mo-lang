@@ -456,6 +456,30 @@ fn init_existing() -> i64 {
     return v;
 }
 
+fn pid1_prep() -> i64 {
+    # PID1 语义：umask 收紧 + 收养孤儿（非 PID1 场景靠 PR_SET_CHILD_SUBREAPER）
+    syscall(95, 22, 0, 0, 0, 0, 0);
+    syscall(157, 36, 1, 0, 0, 0, 0);
+    let fd: i64 = syscall(2, "/proc/self/stat", 0, 0, 0, 0, 0);
+    if fd >= 0 {
+        syscall(3, fd, 0, 0, 0, 0, 0);
+        print("[init] pid1: /proc 已就绪，subreaper=1\n");
+        return 0;
+    }
+    # /proc 不可用（proot / 无 CAP_SYS_ADMIN）：尽力挂上，失败不影响宿主 init 职责
+    syscall(83, "/proc", 493, 0, 0, 0, 0);
+    if syscall(165, "proc", "/proc", "proc", 0, 0, 0) == 0 {
+        print("[init] pid1: 挂载 /proc\n");
+    } else {
+        print("[init] pid1: /proc 不可挂载（proot/无权限），跳过\n");
+    }
+    syscall(83, "/dev/pts", 493, 0, 0, 0, 0);
+    if syscall(165, "devpts", "/dev/pts", "devpts", 0, 0, 0) == 0 {
+        print("[init] pid1: 挂载 /dev/pts\n");
+    }
+    return 0;
+}
+
 fn daemonize() -> i64 {
     let pid: i64 = sh_fork();
     if pid < 0 { return 0 - 1; }
@@ -658,6 +682,7 @@ fn main() -> i64 {
         fclose(probe);
         fs_rm("/var/log/motoko/.probe");
     }
+    pid1_prep();
     signal(1, &on_hup);
     signal(15, &on_term);
     signal(2, &on_term);
@@ -695,8 +720,11 @@ fn main() -> i64 {
     print_nl();
     if n == 0 {
         # init 是常驻角色：无服务表也要活着（否则调用方会当成"init 退出了"）。
-        print("[init] 无服务表，空闲待命\n");
-        while STOP == 0 { usleep(1000000); }
+        print("[init] 无服务表，空闲待命（继续回收孤儿）\n");
+        while STOP == 0 {
+            syscall(61, 0 - 1, &WST, 1, 0, 0, 0);   # wait4 WNOHANG：收孤儿，防僵尸
+            usleep(500000);
+        }
         print("[init] 收到停止信号，退出\n");
         unlink_pid();
         return 0;
@@ -716,7 +744,8 @@ fn main() -> i64 {
         i = i + 1;
     }
     write_state();
-    while nactive() > 0 {
+    # init 常驻：服务全部退出也要待命（否则 PID1 一退，整个系统就停），只在 STOP 后收尾
+    while STOP == 0 {
         # 阻塞 wait4(-1)：init 的常态是"睡在 wait 上，子进程退出即醒"。
         let pid: i64 = syscall(61, 0 - 1, &WST, 0, 0, 0, 0);
         if pid == 0 - 4 {
@@ -752,7 +781,8 @@ fn main() -> i64 {
                 }
             }
         } else {
-            if pid < 0 { return 0 - 1; }
+            if pid == 0 - 10 { usleep(500000); }   # ECHILD：没有子进程了，待命
+            else { if pid < 0 { return 0 - 1; } }
         }
         }
     }
