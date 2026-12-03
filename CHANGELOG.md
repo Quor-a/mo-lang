@@ -1,5 +1,28 @@
 # 变更记录
 
+## v1.1303.0 —— try/catch arm64（内联汇编 setjmp/longjmp）
+
+- **mo2x setjmp/longjmp 改内联汇编自实现**（用户指定）：弃
+  `__builtin_setjmp/longjmp`（freestanding/-nostdlib 不可靠）。
+  jmp_buf 自定义 32 槽；a64: x19-x28+d8-d15+sp/fp/lr，
+  x86: rbx/rbp/r12-r15+sp+返回地址
+- **四坑逐一实测根治**：①a64 `bl` 不压栈——返回地址须存 x30
+  而非读 [sp]；②setjmp 标 noreturn 会让 gcc 把调用点后全部代码
+  当死代码删除；③returns_twice 必须标（-O2 单返回点假设优化）；
+  ④x86 longjmp 改 `jmp *retaddr`（ret 弹栈在优化下不可靠，
+  si_addr=v 实锤），恢复 rsp+8 对齐弹重放槽；setjmp env 指针
+  禁占 rax/rcx（xorl 覆盖 env 实锤）；__mjn/__mje 必须 volatile
+  （returns_twice 后局部缓存致 e 读旧值）
+- **编译管线**：gcc 全部加 `-fcf-protection=none`；函数体尾补
+  `return 0`（main 无显式 return 时 exit 码残留寄存器 → 曾 exit(1)）
+- **实测**：跨函数 panic→catch（too big→caught2）、运行时越界→catch
+  （oob-caught1）、嵌套双 catch（try5）——x86_64 gcc 与 a64
+  qemu **双架构输出逐字节一致、rc 一致**；tests 526/526；
+  01/02/05 冒烟 a64=预期 rc
+- 限制（如实）：mo2x 常量数组索引无运行时越界检查（try5 段1
+  打 0 的根因，独立缺口待后续板块）；moc 直出侧跨函数 panic
+  仍走 jmp（跨函数不进 catch，历史限制不变）
+
 ## v1.1302.0 —— print f64 分派
 
 - **print(f64 表达式) 分派**：`print(pi)`、`print(pi * 2.0)` 自动改调

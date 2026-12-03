@@ -35,15 +35,15 @@ echo "== [2] mo2x 生成 C（cfs / cfs-aarch64） =="
 wc -c $TMP/*.c
 
 echo "== [3] 编译 musl 静态（x86_64，Alpine 可跑） =="
-musl-gcc -static -nostdlib -fno-builtin -O2 -fno-lto -fno-strict-aliasing -Wno-int-conversion \
+musl-gcc -static -nostdlib -fno-builtin -O2 -fno-lto -fcf-protection=none -fno-strict-aliasing -Wno-int-conversion \
   -o $DIST/bin/moc-x86_64-musl $TMP/moc_cfs.c 2>&1 | grep -E 'error' | head -5 || true
-musl-gcc -static -nostdlib -fno-builtin -O2 -fno-lto -fno-strict-aliasing -Wno-int-conversion \
+musl-gcc -static -nostdlib -fno-builtin -O2 -fno-lto -fcf-protection=none -fno-strict-aliasing -Wno-int-conversion \
   -o $DIST/bin/mo2x-x86_64-musl $TMP/mo2x_cfs.c 2>&1 | grep -E 'error' | head -5 || true
 
 echo "== [4] 编译 ARM64 静态（Android / ARM 设备可跑） =="
-aarch64-linux-gnu-gcc -static -nostdlib -fno-builtin -O2 -fno-lto -fno-strict-aliasing -Wno-int-conversion \
+aarch64-linux-gnu-gcc -static -nostdlib -fno-builtin -O2 -fno-lto -fcf-protection=none -fno-strict-aliasing -Wno-int-conversion \
   -o $DIST/bin/moc-aarch64 $TMP/moc_a64.c 2>&1 | grep -E 'error' | head -5 || true
-aarch64-linux-gnu-gcc -static -nostdlib -fno-builtin -O2 -fno-lto -fno-strict-aliasing -Wno-int-conversion \
+aarch64-linux-gnu-gcc -static -nostdlib -fno-builtin -O2 -fno-lto -fcf-protection=none -fno-strict-aliasing -Wno-int-conversion \
   -o $DIST/bin/mo2x-aarch64 $TMP/mo2x_a64.c 2>&1 | grep -E 'error' | head -5 || true
 
 echo "== [5] Windows PE32+（mingw） =="

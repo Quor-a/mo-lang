@@ -5095,6 +5095,9 @@ fn emit_block_body() -> i64 {
     }
     NDEF = 0;
     NCLSV = clsvbase;   # v1.1216: 恢复 clsv 局部条目（跨函数污染隔离）
+    # v1.1303: 函数体尾部补 return 0 —— main 无显式 return 时 C 里
+    # x0 返回值是残留寄存器（实测 exit(1)），补齐保证 exit 码确定。
+    if TGT != T_PY { line("return ((long long)(0));"); }
     if TGT == T_PY { IND = 0; } else { line("}"); }
     return 0;
 }
@@ -8193,9 +8196,29 @@ fn fs_header() -> i64 {
         line("static int __atomic_compare_exchange_8(unsigned char* p, unsigned char* exp, long long des, long long weak, long long smo, long long fmo){ (void)weak;(void)smo;(void)fmo; long long e=*(long long*)exp; long long ok=__atomic_compare_exchange_n((long long*)p,&e,des,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST); *(long long*)exp=e; return (int)ok; }");
         line("static long long __atomic_add_fetch_8(unsigned char* p, long long v, long long mo){ (void)mo; return __atomic_add_fetch((long long*)p,v,__ATOMIC_SEQ_CST); }");
     }
-    line("typedef void* jmp_buf[8];");
-    line("#define setjmp(b) __builtin_setjmp((void**)(b))");
-    line("#define longjmp(b,v) __builtin_longjmp((void**)(b),(int)(v))");
+    # v1.1303: setjmp/longjmp 内联汇编自实现（用户指定）——
+    #   __builtin_setjmp/longjmp 在 freestanding/-nostdlib 下不可靠
+    #   （a64 曾编不过/行为异常）。jmp_buf 自定义 32 槽：
+    #   a64: x19-x28(5×16B) + d8-d15(4×16B) + sp(144) + fp(152) + lr(160)
+    #   x86: rbx/rbp/r12-r15 + rsp(48) + 返回地址(56)
+    #   noinline 必须：setjmp 读栈顶返回地址，被内联即错帧。
+    line("typedef long long jmp_buf[32];");
+    line("static __attribute__((noinline,returns_twice)) long long mo_setjmp(void* env){");
+    line("#if defined(__aarch64__)");
+    line("  __asm__ volatile(\"stp x19,x20,[%0]\\n\\t\" \"stp x21,x22,[%0,#16]\\n\\t\" \"stp x23,x24,[%0,#32]\\n\\t\" \"stp x25,x26,[%0,#48]\\n\\t\" \"stp x27,x28,[%0,#64]\\n\\t\" \"stp d8,d9,[%0,#80]\\n\\t\" \"stp d10,d11,[%0,#96]\\n\\t\" \"stp d12,d13,[%0,#112]\\n\\t\" \"stp d14,d15,[%0,#128]\\n\\t\" \"mov x16,sp\\n\\tstr x16,[%0,#144]\\n\\t\" \"mov x16,x29\\n\\tstr x16,[%0,#152]\\n\\t\" \"mov x16,x30\\n\\tstr x16,[%0,#160]\\n\\t\" \"mov x0,#0\\n\\t\" \"ret\" :: \"r\"(env) : \"x16\",\"memory\");");
+    line("#else");
+    line("  __asm__ volatile(\"movq %%rbx,(%0)\\n\\t\" \"movq %%rbp,8(%0)\\n\\t\" \"movq %%r12,16(%0)\\n\\t\" \"movq %%r13,24(%0)\\n\\t\" \"movq %%r14,32(%0)\\n\\t\" \"movq %%r15,40(%0)\\n\\t\" \"movq %%rsp,48(%0)\\n\\t\" \"movq (%%rsp),%%rcx\\n\\tmovq %%rcx,56(%0)\\n\\t\" \"xorl %%eax,%%eax\\n\\t\" \"ret\" :: \"r\"(env) : \"rax\",\"rcx\",\"memory\");");
+    line("#endif");
+    line("  return 0; }");
+    line("static __attribute__((noinline,noreturn)) void mo_longjmp(void* env, long long v){");
+    line("#if defined(__aarch64__)");
+    line("  __asm__ volatile(\"ldp x19,x20,[%0]\\n\\t\" \"ldp x21,x22,[%0,#16]\\n\\t\" \"ldp x23,x24,[%0,#32]\\n\\t\" \"ldp x25,x26,[%0,#48]\\n\\t\" \"ldp x27,x28,[%0,#64]\\n\\t\" \"ldp d8,d9,[%0,#80]\\n\\t\" \"ldp d10,d11,[%0,#96]\\n\\t\" \"ldp d12,d13,[%0,#112]\\n\\t\" \"ldp d14,d15,[%0,#128]\\n\\t\" \"ldr x16,[%0,#144]\\n\\tmov sp,x16\\n\\t\" \"ldr x16,[%0,#152]\\n\\tmov x29,x16\\n\\t\" \"ldr x30,[%0,#160]\\n\\t\" \"mov x0,%1\\n\\t\" \"ret\" :: \"r\"(env),\"r\"(v) : \"x16\",\"memory\");");
+    line("#else");
+    line("  __asm__ volatile(\"movq 48(%0),%%rsp\\n\\t\" \"addq $8,%%rsp\\n\\t\" \"movq 56(%0),%%rcx\\n\\t\" \"movq (%0),%%rbx\\n\\t\" \"movq 8(%0),%%rbp\\n\\t\" \"movq 16(%0),%%r12\\n\\t\" \"movq 24(%0),%%r13\\n\\t\" \"movq 32(%0),%%r14\\n\\t\" \"movq 40(%0),%%r15\\n\\t\" \"movq %1,%%rax\\n\\t\" \"jmp *%%rcx\" :: \"r\"(env),\"r\"(v) : \"rcx\",\"rax\",\"memory\");");
+    line("#endif");
+    line("  __builtin_unreachable(); }");
+    line("#define setjmp(b) mo_setjmp((void*)(b))");
+    line("#define longjmp(b,v) mo_longjmp((void*)(b),(long long)(v))");
     # 前置声明：真正的定义在文件末尾（紧邻 _start，因为它要读初始栈）。
     # 少了这两行，源码里用 argc() 会触发隐式声明 int argc()，
     # 于是后面 static 定义时报
@@ -8217,7 +8240,7 @@ fn fs_header() -> i64 {
         line("}");
         line("#define MO_WRITE_ 1");
         line("#define MO_EXIT_  60");
-        line("static jmp_buf __mjb[8]; static long long __mjn = 0; static long long __mje = 0;");
+        line("static jmp_buf __mjb[8]; static volatile long long __mjn = 0; static volatile long long __mje = 0;");
         # v1.1219: 此处原发 #define argv(i) 宏 —— 会与文件末尾的 argv() 定义冲突
         # （宏把 `unsigned char* argv(long i){` 展开成非声明 → 编译错）。argv() 函数
         # 在 T_FS 段已正确实现，删宏即可；__mo_argc/__mo_argv 由通用区定义。
@@ -8240,7 +8263,7 @@ fn fs_header() -> i64 {
         line("}");
         line("#define MO_WRITE_ 64");
         line("#define MO_EXIT_  93");
-        line("static jmp_buf __mjb[8]; static long long __mjn = 0; static long long __mje = 0;");
+        line("static jmp_buf __mjb[8]; static volatile long long __mjn = 0; static volatile long long __mje = 0;");
         # exit：libc 风格程序直接调 exit(code) —— freestanding 无 libc。
         # 必须在 mo_syscall 定义之后（否则隐式声明冲突）。
         line("static void __attribute__((noreturn)) mo_exit(long c){ mo_syscall(94,c,0,0,0,0,0); for(;;){} }");
@@ -8268,7 +8291,7 @@ fn fs_header() -> i64 {
     # v1.1216: riscv64 头补齐 mo_oob/panic/assert_（此前整个头漏发，
     # 数组越界检查照常引用 mo_oob → 链接失败 —— 用户自评测 v1.1210.0 缺陷①）
     line("static void __attribute__((noreturn)) mo_exit(long c){ mo_syscall(94,c,0,0,0,0,0); for(;;){} }");
-    line("static jmp_buf __mjb[8]; static long long __mjn = 0; static long long __mje = 0;");
+    line("static jmp_buf __mjb[8]; static volatile long long __mjn = 0; static volatile long long __mje = 0;");
     line("static void assert_(long c, const unsigned char* m){ if(c) return; long mn=0; while(m[mn]) mn++; mo_syscall(MO_WRITE_, 2, (long)m, mn, 0, 0, 0); if(__mjn>0){ __mje=2; longjmp(__mjb[__mjn],1); } mo_syscall(MO_EXIT_, 1, 0, 0, 0, 0, 0); }");
     line("static void panic(const unsigned char* m){ long mn=0; while(m[mn]) mn++; mo_syscall(MO_WRITE_, 2, (long)m, mn, 0, 0, 0); if(__mjn>0){ __mje=2; longjmp(__mjb[__mjn],1); } mo_syscall(MO_EXIT_, 1, 0, 0, 0, 0, 0); }");
     line("static long long mo_oob(long long i, long long n){ if(i<0){ i+=n; } if(i<0||i>=n){ if(__mjn>0){ __mje=1; longjmp(__mjb[__mjn],1); } mo_syscall(MO_WRITE_, 2, (long)\"index out of bounds\\n\", 19, 0, 0, 0); mo_syscall(MO_EXIT_, 1, 0, 0, 0, 0, 0); } return i; }");
@@ -8889,7 +8912,7 @@ fn emit_header() -> i64 {
         # conflicting types）—— include 后统一改名，mo 定义与调用都走 mo_ 前缀。
         line("#define srand mo_srand");
         line("#define rand mo_rand");
-        line("static jmp_buf __mjb[8]; static long long __mjn = 0; static long long __mje = 0;");
+        line("static jmp_buf __mjb[8]; static volatile long long __mjn = 0; static volatile long long __mje = 0;");
         line("static long long __mo_argc = 0; static unsigned char** __mo_argv = 0;");
         line("#define argv(i) ((unsigned char*)__mo_argv[(long)(i)])");
         line("static long argc(void){ return (long)__mo_argc; }");

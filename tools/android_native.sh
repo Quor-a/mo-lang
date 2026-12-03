@@ -121,9 +121,9 @@ int main(int c, char** v) {
 }
 EOF
   LIBC_FLAGS="-lpthread"
-  $CC $CCARGS -static -fno-builtin -O2 -fno-lto -fno-strict-aliasing -Wno-int-conversion -o "$OUT" $W/app_libc.c $LIBC_FLAGS 2>&1 | grep -E "error" | head -10 || true
+  $CC $CCARGS -static -fno-builtin -O2 -fno-lto -fcf-protection=none -fno-strict-aliasing -Wno-int-conversion -o "$OUT" $W/app_libc.c $LIBC_FLAGS 2>&1 | grep -E "error" | head -10 || true
 else
-  $CC $CCARGS -static -nostdlib -fno-builtin -O2 -fno-lto -fno-strict-aliasing -Wno-int-conversion -o "$OUT" $W/app.c 2>&1 | grep -E "error" | head -10 || true
+  $CC $CCARGS -static -nostdlib -fno-builtin -O2 -fno-lto -fcf-protection=none -fno-strict-aliasing -Wno-int-conversion -o "$OUT" $W/app.c 2>&1 | grep -E "error" | head -10 || true
 fi
 [ -f "$OUT" ] || { echo "构建失败"; exit 1; }
 
