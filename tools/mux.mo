@@ -266,6 +266,7 @@ fn spawn_pane(slot: i64, keep: i64) -> i64 {
 let ST: [16] i64 = 0;          # 滚动区上边界（0-based）
 let SB: [16] i64 = 0;          # 滚动区下边界
 let ZOOM: [8] i64 = 0;        # 焦点 pane 临时全屏
+let WTITLE: [128] byte = 0;
 let W: [8] i64 = 0;
 let WN: [8] i64 = 0;
 let LOADED: [8] i64 = 0;
@@ -892,6 +893,7 @@ fn render(c: i64) -> i64 {
         fr = fr + 1;
     }
     fws("\x1b["); fwn(rows); fws(";1H\x1b[7m mux "); fws(&SESSNAME);
+    if load8(&WTITLE + ww * 32) != 0 { fws(":"); fws(&WTITLE + ww * 32); }
     fws(" | win "); fwn(ww + 1); fws("/"); fwn(load64(&WN));
     fws(" | panes "); fwn(pn);
     if load64(&FMT + ww * 8) == 1 { fws(" v"); } else { fws(" h"); }
@@ -899,7 +901,7 @@ fn render(c: i64) -> i64 {
     if zo == 1 { fws(" | zoom"); }
     let zf: i64 = p0 + load64(&FOC + ww * 8);
     if load64(&VIEW + zf * 8) > 0 { fws(" | view "); fwn(load64(&VIEW + zf * 8)); }
-    fws(" | ^b % \" o z [ ] q d c n p W\x1b[0m\x1b[K");
+    fws(" | ^b % \" o z [ ] q d c n p W ,\x1b[0m\x1b[K");
     let gr: i64 = load64(&GR + gslot(zf) * 8);
     let gc: i64 = load64(&GC + gslot(zf) * 8);
     let cy: i64 = load64(&RR + zf * 8) + gr + 1;
@@ -1062,7 +1064,12 @@ fn meta_build(m: i64) -> i64 {
         store64(m + 920 + k * 8, load64(&GATTR + k * 8));
         k = k + 1;
     }
-    return 1048;
+    k = 0;
+    while k < 128 {
+        store8(m + 1048 + k, load8(&WTITLE + k));
+        k = k + 1;
+    }
+    return 1200;
 }
 
 fn state_save() -> i64 {
@@ -1070,9 +1077,9 @@ fn state_save() -> i64 {
     state_path(&SESSNAME, &sp);
     let fd: i64 = syscall(SN_OPEN, &sp, 577, 420, 0, 0, 0);
     if fd < 0 { return -1; }
-    let m: [1088] byte = 0;
+    let m: [1216] byte = 0;
     meta_build(&m);
-    wr_full(fd, &m, 1048);
+    wr_full(fd, &m, 1200);
     wr_full(fd, &GRID, 1048576);
     wr_full(fd, &HIST, 2097152);
     cclose(fd);
@@ -1084,8 +1091,8 @@ fn state_load() -> i64 {
     state_path(&SESSNAME, &sp);
     let fd: i64 = syscall(SN_OPEN, &sp, 0, 0, 0, 0, 0);
     if fd < 0 { return 0; }
-    let m: [1088] byte = 0;
-    if rd_full(fd, &m, 1048) < 1048 { cclose(fd); return 0; }
+    let m: [1216] byte = 0;
+    if rd_full(fd, &m, 1200) < 1200 { cclose(fd); return 0; }
     if load64(&m) != 1296397140 { cclose(fd); return 0; }
     let wn: i64 = load64(&m + 8);
     if wn < 1 { wn = 1; }
@@ -1120,6 +1127,11 @@ fn state_load() -> i64 {
         store64(&GR + k * 8, load64(&m + 664 + k * 8));
         store64(&GC + k * 8, load64(&m + 792 + k * 8));
         store64(&GATTR + k * 8, load64(&m + 920 + k * 8));
+        k = k + 1;
+    }
+    k = 0;
+    while k < 128 {
+        store8(&WTITLE + k, load8(&m + 1048 + k));
         k = k + 1;
     }
     rd_full(fd, &GRID, 1048576);
@@ -1346,6 +1358,14 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
             store64(&VIEW + p * 8, nv);
         }
         store64(&DIRTY, 1);
+    } else if s_starts(&cmd, "WTITLE ") == 1 {
+        let tq: i64 = 0;
+        while tq < 31 && load8(&cmd + 7 + tq) != 0 {
+            store8(&WTITLE + ww * 32 + tq, load8(&cmd + 7 + tq));
+            tq = tq + 1;
+        }
+        store8(&WTITLE + ww * 32 + tq, 0);
+        store64(&DIRTY, 1);
     } else if streq(&cmd, "INFO") == 1 {
         let ib: [128] byte = 0;
         strcpy(&ib, "I ");
@@ -1519,6 +1539,52 @@ fn key_send(fd: i64, ch: i64) -> i64 {
     return 0;
 }
 
+fn die_line(fd: i64, prompt: i64) -> i64 {
+    let ws2: [8] i64 = 0;
+    syscall(SN_IOCTL, 1, TIOCGWINSZ, &ws2, 0, 0, 0);
+    let rr2: i64 = load8(&ws2) + (load8(&ws2 + 1) << 8);
+    if rr2 == 0 { rr2 = 24; }
+    let seq: [32] byte = 0;
+    strcpy(&seq, "\x1b[");
+    cat_num(&seq, rr2);
+    strcat(&seq, ";1H\x1b[0m");
+    cwrite(1, &seq, slen(&seq));
+    cwrite(1, prompt, slen(prompt));
+    let out: [64] byte = 0;
+    let ol: i64 = 0;
+    while 1 {
+        let c1: [1] byte = 0;
+        let r1: i64 = cread(0, &c1, 1);
+        if r1 <= 0 { sleep_ms(8); }
+        else {
+            let ch1: i64 = load8(&c1);
+            if ch1 == 10 || ch1 == 13 { return 0; }
+            if ch1 == 27 { return 0; }
+            if ch1 == 127 || ch1 == 8 {
+                if ol > 0 {
+                    ol = ol - 1;
+                    store8(&out + ol, 0);
+                    cwrite(1, "\x08 \x08", 4);
+                }
+            } else if ch1 >= 32 && ol < 60 {
+                store8(&out + ol, ch1);
+                ol = ol + 1;
+                store8(&out + ol, 0);
+                cwrite(1, &c1, 1);
+            }
+        }
+    }
+    if ol > 0 {
+        let bcmd: [96] byte = 0;
+        store8(&bcmd, RS);
+        strcpy(&bcmd + 1, "WTITLE ");
+        strcat(&bcmd, &out);
+        strcat(&bcmd, "\n");
+        cwrite(fd, &bcmd, slen(&bcmd));
+    }
+    return 0;
+}
+
 fn handle_ctrl(fd: i64, ch: i64) -> i64 {
     if ch == 100 { return 1; }
     if ch == 37 { isplit(fd, 1); }
@@ -1552,6 +1618,9 @@ fn handle_ctrl(fd: i64, ch: i64) -> i64 {
         let bc: [32] byte = 0;
         store8(&bc, RS); strcpy(&bc + 1, "WNEW\n");
         cwrite(fd, &bc, slen(&bc));
+    }
+    if ch == 44 {
+        die_line(fd, "重命名窗口: ");
     }
     if ch == 87 {
         let bw: [32] byte = 0;
@@ -1590,6 +1659,9 @@ fn cmd_attach(name: i64) -> i64 {
     set_nonblock(fd);
     let prefix: i64 = 0;
     let lastsz: i64 = 0;
+    let rnm: i64 = 0;
+    let rbuf: [64] byte = 0;
+    let rl: i64 = 0;
     while 1 {
         let ws: [8] i64 = 0;
         syscall(SN_IOCTL, 1, TIOCGWINSZ, &ws, 0, 0, 0);
@@ -1650,12 +1722,52 @@ fn cmd_attach(name: i64) -> i64 {
                 let ch: i64 = load8(&GB2 + i2);
                 if prefix == 1 {
                     prefix = 0;
-                    let rc: i64 = handle_ctrl(fd, ch);
-                    if rc == 1 {
-                        cwrite(1, "\x1b[2J\x1b[H", 7);
-                        term_restore(0, &sv);
-                        print("[已分离]\n");
-                        return 0;
+                    if ch == 44 {
+                        rnm = 1;
+                        rl = 0;
+                        store8(&rbuf, 0);
+                        let sq: [40] byte = 0;
+                        strcpy(&sq, "\x1b[");
+                        cat_num(&sq, rr);
+                        strcat(&sq, ";1H\x1b[0m\x1b[7m 重命名窗口: \x1b[0m");
+                        cwrite(1, &sq, slen(&sq));
+                    } else {
+                        let rc: i64 = handle_ctrl(fd, ch);
+                        if rc == 1 {
+                            cwrite(1, "\x1b[2J\x1b[H", 7);
+                            term_restore(0, &sv);
+                            print("[已分离]\n");
+                            return 0;
+                        }
+                    }
+                } else if rnm == 1 {
+                    if ch == 10 || ch == 13 {
+                        rnm = 0;
+                        if rl > 0 {
+                            let rb: [96] byte = 0;
+                            store8(&rb, RS);
+                            strcpy(&rb + 1, "WTITLE ");
+                            strcat(&rb, &rbuf);
+                            strcat(&rb, "\n");
+                            cwrite(fd, &rb, slen(&rb));
+                        }
+                        let rs2: [40] byte = 0;
+                        store8(&rs2, RS);
+                        strcpy(&rs2 + 1, "RES ");
+                        cat_num(&rs2, rr);
+                        strcat(&rs2, " ");
+                        cat_num(&rs2, cc);
+                        strcat(&rs2, "\n");
+                        cwrite(fd, &rs2, slen(&rs2));
+                    } else if ch == 127 || ch == 8 {
+                        if rl > 0 { rl = rl - 1; store8(&rbuf + rl, 0); cwrite(1, "\x08 \x08", 4); }
+                    } else if ch >= 32 && rl < 60 {
+                        store8(&rbuf + rl, ch);
+                        rl = rl + 1;
+                        store8(&rbuf + rl, 0);
+                        let one3: [1] byte = 0;
+                        store8(&one3, ch);
+                        cwrite(1, &one3, 1);
                     }
                 } else if ch == 2 {
                     prefix = 1;
