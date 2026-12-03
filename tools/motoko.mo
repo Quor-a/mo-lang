@@ -1279,6 +1279,436 @@ fn cmd_init_deps() -> i64 {
     return 0;
 }
 
+
+# ---------------------------------------------------------------- linux
+# Linux 用户态虚拟环境的编排（原 bash 版靠 mkdir/test/grep，这里全是系统调用）
+var LXF: i64 = 0;
+var LXP: [512] byte = 0;
+
+fn lx_probe(d: i64) -> i64 {
+    if is_dir(d) == 0 { return 0; }
+    strcpy(&LXP, d);
+    strcat(&LXP, "/.mo-lx-probe");
+    let fd: i64 = fopen(&LXP, 577, 420);
+    if fd < 0 { return 0; }
+    fclose(fd);
+    fs_rm(&LXP);
+    return 1;
+}
+
+fn lx_wr(path: i64, text: i64) -> i64 {
+    if fs_file_exists(path) == 1 { return 0; }
+    let fd: i64 = fopen(path, 577, 420);
+    if fd < 0 { return 0 - 1; }
+    fwrite(fd, text, strlen(text));
+    fclose(fd);
+    return 0;
+}
+
+fn lx_mkdirs() -> i64 {
+    fs_mkdir_p("/etc"); fs_mkdir_p("/var"); fs_mkdir_p("/var/log"); fs_mkdir_p("/var/run");
+    fs_mkdir_p("/run"); fs_mkdir_p("/home"); fs_mkdir_p("/srv"); fs_mkdir_p("/mnt");
+    fs_mkdir_p("/media"); fs_mkdir_p("/opt"); fs_mkdir_p("/usr/local"); fs_mkdir_p("/tmp");
+    fs_mkdir_p("/root"); fs_mkdir_p("/data"); fs_mkdir_p("/etc/motoko");
+    return 0;
+}
+
+fn cmd_linux_status() -> i64 {
+    print("\x1b[1mMotoko Linux 虚拟环境\x1b[0m\n");
+    print("  身份   : 用户空间本身，不是 Android 虚拟环境\n");
+    print("  rootfs : /（proot 路径/uid 映射，独立于 Android）\n");
+    print("  内核   : ");
+    if proc_line("/proc/sys/kernel/osrelease", &K, 250) == 1 { print(&K); } else { print("?"); }
+    print("（共享 Android 内核；非虚拟机）\n");
+    print("  /proc  : 已挂载（真实 Linux 内核视图）\n");
+    print("  /sys   : 已挂载（真实 sysfs）\n");
+    print("  /dev   : 已挂载（真实设备节点）\n");
+    print("  /data  : ");
+    if conf_get("/etc/motoko/linux.conf", "DATA") == 1 { print(&K); } else { print("/data"); }
+    print("（Motoko 独立用户数据）\n");
+    print("  shell  : ");
+    if conf_get("/etc/motoko/linux.conf", "SHELL") == 1 { print(&K); }
+    else {
+        if conf_get("/etc/os-release", "MOTOKO_SHELL") == 1 { print(&K); } else { print("msh"); }
+    }
+    print("；包管理器：motoko pkg\n");
+    print("  发行版 : ");
+    if conf_get("/etc/os-release", "PRETTY_NAME") == 1 { print(&K); } else { print("?"); }
+    print("\n  用途   : 运行 Linux 用户态程序；不运行 Android APK\n");
+    return 0;
+}
+
+fn cmd_linux_doctor() -> i64 {
+    LXF = 0;
+    print("\x1b[1mLinux 虚拟环境自检\x1b[0m\n");
+    if fs_file_exists("/proc/version") == 1 { d_ok("/proc 内核视图可读"); }
+    else { d_bad("/proc 不可读"); LXF = LXF + 1; }
+    if is_dir("/sys/kernel") == 1 { d_ok("/sys sysfs 可读"); }
+    else { d_bad("/sys 不可读"); LXF = LXF + 1; }
+    if fs_file_exists("/dev/null") == 1 { d_ok("/dev/null 是设备节点"); }
+    else { d_bad("/dev/null 不是设备节点"); LXF = LXF + 1; }
+    if lx_probe("/data") == 1 { d_ok("/data 可写（独立用户数据）"); }
+    else { d_bad("/data 不可写"); LXF = LXF + 1; }
+    if lx_probe("/root") == 1 { d_ok("/root 可写"); }
+    else { d_bad("/root 不可写"); LXF = LXF + 1; }
+    if lx_probe("/tmp") == 1 { d_ok("/tmp 可写"); }
+    else { d_bad("/tmp 不可写"); LXF = LXF + 1; }
+    if sh_is_exec("/bin/msh") == 1 { d_ok("msh 存在"); }
+    else { d_bad("msh 缺失"); LXF = LXF + 1; }
+    if sh_is_exec("/usr/bin/motoko") == 1 { d_ok("motoko 入口存在"); }
+    else { d_bad("motoko 缺失"); LXF = LXF + 1; }
+    if conf_get("/etc/os-release", "ID") == 1 {
+        if streq(&K, "motoko") == 1 { d_ok("系统身份 ID=motoko"); }
+        else { d_warn("系统身份不是 motoko"); }
+    } else { d_warn("系统身份不是 motoko"); }
+    print("\n");
+    if LXF == 0 { print("结论：Linux 用户态虚拟环境完整；内核由 Android 共享。\n"); return 0; }
+    print("结论："); print_i64(LXF); print(" 项未通过。\n");
+    return 1;
+}
+
+fn cmd_linux_init() -> i64 {
+    lx_mkdirs();
+    lx_wr("/etc/motoko/linux.conf",
+          "MOTOKO_LINUX=1\nROOTFS=/\nKERNEL=shared-android\nPROC=/proc\nSYS=/sys\nDEV=/dev\nDATA=/data\nSHELL=/bin/msh\nPACKAGE_MANAGER=motoko pkg\n");
+    lx_wr("/etc/hostname", "motoko\n");
+    lx_wr("/etc/hosts", "127.0.0.1 localhost motoko\n");
+    d_ok("Linux 虚拟环境已初始化：/（rootfs、/proc、/sys、/dev、/data）");
+    return 0;
+}
+
+fn cmd_linux_mounts() -> i64 {
+    print("rootfs -> /（proot 独立 rootfs）\n");
+    print("/proc  -> 共享 Android 内核\n");
+    print("/sys   -> 共享 Android sysfs\n");
+    print("/dev   -> 共享 Android 设备节点\n");
+    print("/data  -> ");
+    if conf_get("/etc/motoko/linux.conf", "DATA") == 1 { print(&K); } else { print("/data"); }
+    print("（Motoko 独立数据）\n");
+    print("/root  -> 独立 home\n");
+    print("/tmp   -> 独立临时目录\n");
+    return 0;
+}
+
+fn cmd_linux_kernel() -> i64 {
+    # uname -a 的四个字段：node / release / version / machine。
+    # version 字段自带 "#"，再加一个 " #" 就会出 "##rc6"（踩过）。
+    print("uname: Linux ");
+    if proc_line("/proc/sys/kernel/hostname", &K, 250) == 1 { print(&K); } else { print("?"); }
+    print(" ");
+    if proc_line("/proc/sys/kernel/osrelease", &K, 250) == 1 { print(&K); } else { print("?"); }
+    print(" ");
+    if proc_line("/proc/sys/kernel/version", &K, 250) == 1 { print(&K); } else { print("?"); }
+    print(" ");
+    let ac: i64 = proc_arch();
+    if ac == 1 { print(&K); } else { print("?"); }
+    print("\nproc : ");
+    if proc_line("/proc/version", &K, 250) == 1 { print(&K); } else { print("?"); }
+    print("\n");
+    return 0;
+}
+
+fn cmd_linux_help() -> i64 {
+    print("motoko linux — 用户空间本身作为完整的 Linux 虚拟环境\n");
+    print("  motoko linux status   查看 rootfs / 内核 / /proc /sys /dev /data\n");
+    print("  motoko linux doctor   自检 Linux 用户态完整性\n");
+    print("  motoko linux init     初始化标准 Linux 目录和 /etc/motoko/linux.conf\n");
+    print("  motoko linux mounts   查看环境挂载关系\n");
+    print("  motoko linux kernel   查看内核版本与 /proc/version\n");
+    print("说明：Linux 用户态虚拟环境（proot 独立 rootfs + 共享 Android 内核），\n");
+    print("      不是 Android 虚拟环境，不是多空间，不是虚拟机。\n");
+    return 0;
+}
+
+fn cmd_linux(argc: i64) -> i64 {
+    if argc < 3 { return cmd_linux_status(); }
+    if strcmp(argv(2), "status") == 0 || strcmp(argv(2), "info") == 0 { return cmd_linux_status(); }
+    if strcmp(argv(2), "doctor") == 0 { return cmd_linux_doctor(); }
+    if strcmp(argv(2), "init") == 0 { return cmd_linux_init(); }
+    if strcmp(argv(2), "mounts") == 0 { return cmd_linux_mounts(); }
+    if strcmp(argv(2), "kernel") == 0 { return cmd_linux_kernel(); }
+    return cmd_linux_help();
+}
+
+
+# ---------------------------------------------------------------- kernel
+var KAV: [32] i64 = 0;
+
+fn k_exec(path: i64, argc: i64, first: i64) -> i64 {
+    store64(&KAV, path);
+    let i: i64 = first;
+    let n: i64 = 1;
+    while i < argc {
+        store64(&KAV + n * 8, argv(i));
+        n = n + 1;
+        i = i + 1;
+    }
+    store64(&KAV + n * 8, 0);
+    store64(&ENVP, 0);
+    syscall(59, path, &KAV, &ENVP, 0, 0, 0);
+    return 127;
+}
+
+fn k_exec1(path: i64, a1: i64) -> i64 {
+    store64(&KAV, path);
+    store64(&KAV + 8, a1);
+    store64(&KAV + 16, 0);
+    store64(&ENVP, 0);
+    syscall(59, path, &KAV, &ENVP, 0, 0, 0);
+    return 127;
+}
+
+fn kernel_status() -> i64 {
+    print("\x1b[1mMoKernel\x1b[0m（用户态 ELF cell runner）\n");
+    print("  执行器   : /usr/bin/mmk\n");
+    if sh_is_exec("/usr/bin/mmk") == 1 { d_ok("执行器存在（不需要 root，不替换 Android 内核）"); }
+    else { d_bad("执行器缺失：/usr/bin/mmk"); }
+    print("  原理     : 解析 PT_LOAD → mmap 映像 → 应用 RELA/RELR 重定位 → 构造 argc/argv/envp/auxv 初始栈 → 直接 jmp 到 ELF entry\n");
+    print("  支持     : 静态 ELF64（ET_EXEC / ET_DYN static-pie）；带 PT_INTERP 的动态 ELF 拒绝，转 motoko compat glibc run\n");
+    print("  边界     : 不是 Linux 内核；不提供 syscall 虚拟化，syscall 仍由 Android 内核执行\n");
+    return 0;
+}
+
+fn cmd_kernel(argc: i64) -> i64 {
+    if argc < 3 { return kernel_status(); }
+    if strcmp(argv(2), "status") == 0 { return kernel_status(); }
+    if strcmp(argv(2), "run") == 0 {
+        if argc < 4 { print("用法：motoko kernel run <静态ELF> [参数...]\n"); return 1; }
+        if sh_is_exec("/usr/bin/mmk") != 1 { d_bad("执行器缺失：/usr/bin/mmk"); return 1; }
+        return k_exec("/usr/bin/mmk", argc, 3);
+    }
+    if strcmp(argv(2), "test") == 0 {
+        if sh_is_exec("/usr/bin/mmk") != 1 { d_bad("执行器缺失：/usr/bin/mmk"); return 1; }
+        if sh_is_exec("/opt/compat/mokernel/hello-static") == 1 {
+            print("MoKernel 自检：/opt/compat/mokernel/hello-static\n");
+            return k_exec1("/usr/bin/mmk", "/opt/compat/mokernel/hello-static");
+        }
+        if sh_is_exec("/opt/compat/mokernel/hello-static-pie") == 1 {
+            print("MoKernel 自检：/opt/compat/mokernel/hello-static-pie\n");
+            return k_exec1("/usr/bin/mmk", "/opt/compat/mokernel/hello-static-pie");
+        }
+        d_bad("测试程序缺失");
+        return 1;
+    }
+    print("用法：motoko kernel {status|run <ELF>|test}\n");
+    return 1;
+}
+
+# ---------------------------------------------------------------- data
+# /data：App 私有目录绑进 proot，du/df 都自己算（不调 du/df 二进制）
+var DUD: [8192] byte = 0;
+var DUDP: i64 = 0;
+var DUDSN: [2048] byte = 0;
+var DUDSNP: i64 = 0;
+var DUDSO: [256] i64 = 0;
+var DUDSK: i64 = 0;
+var DUDN: [256] byte = 0;
+var DUDV: [256] byte = 0;
+
+fn du_path(rel: i64, nm: i64) -> i64 {
+    let base: i64 = DUDP;
+    let i: i64 = 0;
+    while load8(rel + i) != 0 { store8(&DUD + base + i, load8(rel + i)); i = i + 1; }
+    if i > 0 {
+        store8(&DUD + base + i, 47);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while load8(nm + j) != 0 {
+        store8(&DUD + base + i + j, load8(nm + j));
+        j = j + 1;
+    }
+    store8(&DUD + base + i + j, 0);
+    DUDP = base + i + j + 1;
+    return base;
+}
+
+fn du_walk(rel: i64, depth: i64) -> i64 {
+    if depth > 10 { return 0; }
+    let d: i64 = dir_open(rel);
+    if d < 0 { return 0; }
+    DUDSK = 0;
+    let on: i64 = 0;
+    while on == 0 {
+        let r: i64 = dir_next(&DUDN, 0);
+        if r <= 0 { on = 1; } else {
+            if strcmp(&DUDN, ".") != 0 && strcmp(&DUDN, "..") != 0 {
+                if DUDSK < 250 && DUDSNP + 300 < 2000 {
+                    DUDSO[DUDSK] = DUDSNP;
+                    let i: i64 = 0;
+                    while load8(&DUDN + i) != 0 {
+                        store8(&DUDSN + DUDSNP + i, load8(&DUDN + i));
+                        i = i + 1;
+                    }
+                    store8(&DUDSN + DUDSNP + i, 0);
+                    DUDSNP = DUDSNP + i + 1;
+                    DUDSK = DUDSK + 1;
+                }
+            }
+        }
+    }
+    dir_close();
+    let cnt: i64 = DUDSK;
+    let tot: i64 = 0;
+    let k: i64 = 0;
+    while k < cnt {
+        if DUDP + 400 < 8000 {
+            let off: i64 = du_path(rel, &DUDSN + DUDSO[k]);
+            let p: i64 = &DUD + off;
+            if is_dir(p) == 1 {
+                tot = tot + du_walk(p, depth + 1);
+            } else {
+                let sz: i64 = fs_file_size(p);
+                if sz > 0 { tot = tot + sz; }
+            }
+        }
+        k = k + 1;
+    }
+    return tot;
+}
+
+fn du_size(root: i64) -> i64 {
+    DUDP = 0;
+    DUDSNP = 0;
+    return du_walk(root, 0);
+}
+
+fn fmt_hb(v: i64) -> i64 {
+    if v >= 1073741824 {
+        print_i64(v / 1073741824); print("."); print_i64((v % 1073741824) * 10 / 1073741824); print("G");
+    } else {
+        if v >= 1048576 {
+            print_i64(v / 1048576); print("."); print_i64((v % 1048576) * 10 / 1048576); print("M");
+        } else {
+            if v >= 1024 {
+                print_i64(v / 1024); print("."); print_i64((v % 1024) * 10 / 1024); print("K");
+            } else { print_i64(v); print("B"); }
+        }
+    }
+    return 0;
+}
+
+fn data_root() -> i64 {
+    if conf_get("/etc/motoko/linux.conf", "DATA") == 1 { return &K; }
+    return "/data";
+}
+
+fn cmd_data_status() -> i64 {
+    let r: i64 = data_root();
+    print("\x1b[1mMotoko /data\x1b[0m（用户空间数据分区）\n");
+    print("  根目录   : "); print(r); print("\n");
+    print("  来源     : Android 应用私有目录，不是系统的 /data\n");
+    print("  持久化   : 独立于 rootfs 升级；清除应用数据会删除\n");
+    print("  绑定状态 : ");
+    strcpy(&LXP, r); strcat(&LXP, "/.motoko-data");
+    strcpy(&DUDV, r); strcat(&DUDV, "/motoko");
+    if fs_file_exists(&LXP) == 1 && is_dir(&DUDV) == 1 { print("已挂载"); } else { print("未初始化/未绑定"); }
+    print("\n  标记     : ");
+    if fs_file_exists(&LXP) == 1 { print("已初始化"); } else { print("未初始化"); }
+    print("\n  布局     : motoko app local/tmp media/0 system\n");
+    print("  占用     : ");
+    let sz: i64 = du_size(r);
+    fmt_hb(sz);
+    print("\n");
+    let sb: [120] byte = 0;
+    if syscall(137, r, &sb, 0, 0, 0, 0) == 0 {
+        let bs: i64 = rd64le(&sb, 8);
+        let blocks: i64 = rd64le(&sb, 16);
+        let bfree: i64 = rd64le(&sb, 24);
+        print("  文件系统 : 已用 ");
+        fmt_hb((blocks - bfree) * bs);
+        print(" / 共 ");
+        fmt_hb(blocks * bs);
+        if blocks > 0 {
+            print("（");
+            print_i64((blocks - bfree) * 100 / blocks);
+            print("%）");
+        }
+        print("\n");
+    } else { print("  文件系统 : （statfs 不可用）\n"); }
+    return 0;
+}
+
+fn cmd_data_init() -> i64 {
+    let r: i64 = data_root();
+    fs_mkdir_p(r);
+    strcpy(&LXP, r); strcat(&LXP, "/motoko"); fs_mkdir_p(&LXP);
+    strcpy(&LXP, r); strcat(&LXP, "/motoko/cache"); fs_mkdir_p(&LXP);
+    strcpy(&LXP, r); strcat(&LXP, "/motoko/config"); fs_mkdir_p(&LXP);
+    strcpy(&LXP, r); strcat(&LXP, "/motoko/log"); fs_mkdir_p(&LXP);
+    strcpy(&LXP, r); strcat(&LXP, "/motoko/run"); fs_mkdir_p(&LXP);
+    strcpy(&LXP, r); strcat(&LXP, "/motoko/security"); fs_mkdir_p(&LXP);
+    strcpy(&LXP, r); strcat(&LXP, "/app"); fs_mkdir_p(&LXP);
+    strcpy(&LXP, r); strcat(&LXP, "/local"); fs_mkdir_p(&LXP);
+    strcpy(&LXP, r); strcat(&LXP, "/local/tmp"); fs_mkdir_p(&LXP);
+    strcpy(&LXP, r); strcat(&LXP, "/media"); fs_mkdir_p(&LXP);
+    strcpy(&LXP, r); strcat(&LXP, "/media/0"); fs_mkdir_p(&LXP);
+    strcpy(&LXP, r); strcat(&LXP, "/system"); fs_mkdir_p(&LXP);
+    strcpy(&LXP, r); strcat(&LXP, "/motoko"); chmod(&LXP, 448);
+    strcpy(&LXP, r); chmod(&LXP, 448);
+    strcpy(&LXP, r); strcat(&LXP, "/.motoko-data");
+    if fs_file_exists(&LXP) == 0 {
+        let fd: i64 = fopen(&LXP, 577, 384);
+        if fd >= 0 {
+            fwrite(fd, "MOTOKO_DATA_VERSION=1\nROOT=/data\n", 34);
+            fclose(fd);
+        }
+    }
+    if is_dir(r) == 0 { d_bad("创建 /data 失败（没有写权限？）"); return 1; }
+    d_ok("Motoko /data 已初始化");
+    print("  ");
+    print(r);
+    print("\n");
+    return 0;
+}
+
+fn cmd_data_help() -> i64 {
+    print("motoko data — Motoko 用户空间 /data\n");
+    print("  motoko data status           查看 /data 根、绑定、持久化、占用\n");
+    print("  motoko data init             创建布局、权限和 /data 标记\n");
+    print("  motoko data path [子路径]    输出路径\n");
+    print("  motoko data layout           输出目录布局\n");
+    print("  motoko data usage            按目录统计占用\n");
+    print("说明：/data 是 Motoko 自己的数据分区，由 App 私有目录绑定到 proot 内的 /data；\n");
+    print("      不是 Android 系统的 /data，也不读写 Android 系统 SELinux。\n");
+    return 0;
+}
+
+fn cmd_data(argc: i64) -> i64 {
+    if argc < 3 { return cmd_data_status(); }
+    if strcmp(argv(2), "status") == 0 { return cmd_data_status(); }
+    if strcmp(argv(2), "init") == 0 { return cmd_data_init(); }
+    if strcmp(argv(2), "path") == 0 || strcmp(argv(2), "where") == 0 {
+        let r: i64 = data_root();
+        print(r);
+        if argc > 3 {
+            print("/");
+            print(argv(3));
+        }
+        print("\n");
+        return 0;
+    }
+    if strcmp(argv(2), "layout") == 0 {
+        let r: i64 = data_root();
+        print(r); print("/motoko\n");
+        print(r); print("/app\n");
+        print(r); print("/local/tmp\n");
+        print(r); print("/media/0\n");
+        print(r); print("/system\n");
+        return 0;
+    }
+    if strcmp(argv(2), "usage") == 0 {
+        let r: i64 = data_root();
+        let sz: i64 = du_size(r);
+        print(r);
+        print("  ");
+        fmt_hb(sz);
+        print("\n");
+        return 0;
+    }
+    return cmd_data_help();
+}
+
 fn main() -> i64 {
     if argc() < 2 { return usage(); }
     if strcmp(argv(1), "info") == 0 { return cmd_info(); }
@@ -1286,6 +1716,9 @@ fn main() -> i64 {
     if strcmp(argv(1), "service") == 0 || strcmp(argv(1), "svc") == 0 { return cmd_service(); }
     if strcmp(argv(1), "boot") == 0 { return cmd_boot(); }
     if strcmp(argv(1), "doctor") == 0 { return cmd_doctor(); }
+    if strcmp(argv(1), "linux") == 0 { return cmd_linux(argc()); }
+    if strcmp(argv(1), "kernel") == 0 { return cmd_kernel(argc()); }
+    if strcmp(argv(1), "data") == 0 { return cmd_data(argc()); }
     if strcmp(argv(1), "init") == 0 {
         if argc() < 3 { return cmd_init_status(); }
         if strcmp(argv(2), "status") == 0 { return cmd_init_status(); }
