@@ -368,13 +368,24 @@ fn cmd_install(spec: i64) -> i64 {
     pj3(&w, &ROOT, "/tmp/mpkw", "");
     fs_mkdir_p(&w);
 
-    let ptar: [1024] byte = 0;
-    pj(&ptar, &w, "/p.tar");
-    let g: i64 = gunzip_file(&abs, &ptar);
-    if g < 0 { print("不是有效的 .mpk（gzip 解压失败）\n"); return 1; }
+    # 容器判定：gzip（1f 8b）先解压；裸 tar 直接读
+    let fd: i64 = fopen(&abs, 0, 0);
+    if fd < 0 { print("打不开包文件\n"); return 1; }
+    let mb: [2] byte = 0;
+    fread(fd, &mb, 2);
+    fclose(fd);
 
     if syscall(80, &w, 0, 0, 0, 0, 0) < 0 { print("无法进入解包目录\n"); return 1; }
-    let t: i64 = tar_unpack("p.tar");
+    let t: i64 = 0 - 1;
+    if load8(&mb) == 31 && load8(&mb + 1) == 139 {
+        let ptar: [1024] byte = 0;
+        pj(&ptar, &w, "/p.tar");
+        let g: i64 = gunzip_file(&abs, &ptar);
+        if g < 0 { print("不是有效的 .mpk（gzip 解压失败）\n"); return 1; }
+        t = tar_unpack("p.tar");
+    } else {
+        t = tar_unpack(&abs);
+    }
     if t < 0 { print("不是有效的 .mpk（tar 解包失败）\n"); return 1; }
 
     let mfp: [1024] byte = 0;

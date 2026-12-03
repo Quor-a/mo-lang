@@ -15,7 +15,7 @@ import "io.mo";
 
 var zeros: [512] byte = 0;   # 数据补齐必须用真零，不能拿头缓冲凑（会污染下一个头）
 var TAR_CHK: i64 = 0;
-var gz_buf: [65536] byte = 0;
+var gz_buf: [1048576] byte = 0;
 
 # ---- 八进制字段写入（tar 头里数字都是八进制 ASCII）----
 # 写 n 位宽的八进制数，前面补 '0'，最后一位是空格或 NUL
@@ -96,11 +96,11 @@ fn tar_pack(out: i64, files: i64, n: i64) -> i64 {
     let fd: i64 = fopen(out, 577, 420);
     if fd < 0 { return -1; }
     let hdr: [512] byte = 0;
-    let body: [65536] byte = 0;
+    let body: [1048576] byte = 0;
     let i: i64 = 0;
     while i < n {
         let path: i64 = load64(files + i * 8);
-        let sz: i64 = read_file(path, &body, 65536);
+        let sz: i64 = read_file(path, &body, 1048576);
         if sz < 0 { fclose(fd); return -2; }
         tar_hdr(&hdr, path, sz, 420);
         fwrite(fd, &hdr, 512);
@@ -216,8 +216,8 @@ fn gzip_file(src: i64, dst: i64) -> i64 {
 
 # 解 gzip（只支持 stored 模式的数据块）
 # ---------- v1.241 fixed-Huffman inflate ----------
-var GZ_DAT: [65536] byte = 0;
-var GZ_OUT: [131072] byte = 0;
+var GZ_DAT: [1048576] byte = 0;
+var GZ_OUT: [4194304] byte = 0;
 var GZ_POS: i64 = 0;
 var GZ_BIT: i64 = 0;
 var GZ_OLEN: i64 = 0;
@@ -622,7 +622,7 @@ fn gzm_insert(pos: i64) -> i64 {
 #   返回 0 / 负错。输入 ≤ 130000 字节。
 fn gzip_write(src: i64, dst: i64) -> i64 {
     if GZ_INIT == 0 { gz_setup(); }
-    let n: i64 = read_file(src, &gz_buf, 65500);
+    let n: i64 = read_file(src, &gz_buf, 1048570);
     if n < 0 { return -1; }
     GZW_LEN = 0; GZW_ACC = 0; GZW_NB = 0;
     # gzip 头：1f 8b 08 00 00 00 00 00 00 03
@@ -731,7 +731,7 @@ fn gzip_write(src: i64, dst: i64) -> i64 {
 }
 
 fn gunzip_file(src: i64, dst: i64) -> i64 {
-    GZ_RN = read_file(src, &gz_buf, 65536);
+    GZ_RN = read_file(src, &gz_buf, 1048576);
     if GZ_RN < 18 { return -1; }
     if load8(&gz_buf) != 31 { return -2; }
     if load8(&gz_buf + 1) != 139 { return -2; }
