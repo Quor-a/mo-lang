@@ -1,5 +1,39 @@
 # 变更记录
 
+## v1.1304.0 —— moc 直出侧 try/catch：跨函数 panic/越界进 catch（纯机器码 setjmp/longjmp）
+
+- **moc 直出自建机器码 setjmp/longjmp**（不依赖 libc/mo2x C 路径）：
+  `emit_setjmp_fn`（保存 rbx/rbp/r12-r15/rsp，x86 `call` 压栈故
+  `[rsp]` 即返回地址，与 a64 `bl` 相反）、`emit_longjmp_fn`
+  （恢复寄存器+`jmp *retaddr`，恢复 rsp 后 `add rsp,8` 弹重放槽），
+  程序末按需发射（JBREQ 兜底）
+- **触发点运行时判断**（编译期 try 深度在被调函数里恒 0，必须
+  运行时判）：数据段 JBACT（try 活跃标志）+JBENV（当前 env 槽）；
+  parse_try 进入置位/落点恢复/出口按外层深度恢复；越界与 panic
+  触发点 pushfq+push rax 双保护（rax 是触发点数据、cmp 标志必须
+  保）后 test JBACT 分派：活跃且条件成立 → mo_longjmp，否则回落
+  原 jcc→panic_label
+- **五坑逐一实测根治**：①runtime 函数在 try 现场先发射 → 后向
+  call 的 rel32 永不 patch → 跳入口 SEGV（"before" 死循环）——
+  runtime 只在程序末发射、标签前向引用；②`if LJSN>=0` 守卫把
+  parse_try 预分配标签误判为已发射 → 函数体从未发射——改 JSEM/
+  JLEM 独立标志；③触发点 movabs rax 毁元素值 → 26_array_init 等
+  大面积 rc=139——push rax 保护；④jmp 分支结构反了：无 try 路径
+  fallthrough 掉进 throw thunk（pop 空栈）→ lno/lth/lct 三标签
+  重排，继续点放 thunk 之后；⑤活跃路径曾无条件 longjmp——合法
+  索引也进 catch（try5 f(2) 误报 cc、352 循环 try 全误捕获）——
+  活跃路径也先判条件再 throw
+- **实测**：try0（无 throw）/try1（跨函数 panic→caught2）/
+  try2（同函数 panic）/try4（跨函数越界→oob-caught1）/
+  try5（2|c2+1|3|99——合法索引不误捕获）直出 x86 全绿；
+  352_try_catch（嵌套/外层/循环内 try）rc=0；tests 424/102 与
+  v1.1303 基线完全一致（差异=0）
+- 限制（如实）：①触发点每处 +6 条指令（pushfq/push/test/je），
+  代码膨胀约 10%；②当日环境实测 v1.1303 与 v1.1304 均
+  424/102（104_component 等 component/uic 家族在编译错误路径
+  SEGV——错误 elf 仍产出设计下的预存问题，另立板块）；
+  ③a64 直出侧 try 尚未验证（mo2x a64 路径 v1.1303 已绿）
+
 ## v1.1303.0 —— try/catch arm64（内联汇编 setjmp/longjmp）
 
 - **mo2x setjmp/longjmp 改内联汇编自实现**（用户指定）：弃

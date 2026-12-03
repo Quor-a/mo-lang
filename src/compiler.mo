@@ -288,6 +288,14 @@ var K_TRYD:   i64 = 2520;   # v1.1172 try 深度（编译期，嵌套 try 层数
 var K_TRYL0:  i64 = 2528;   # 最内层 try 的 catch 标签 id（-1 = 无）
 var K_TRYSP:  i64 = 2536;   # v1.1172: 已分配的运行时 rsp 保存槽数（数据段）
 var TryLS: [64] i64 = 0;
+var TryJB: [64] i64 = 0;     # v1.1304: 每层 try 的 jmp_buf（数据段 64B）——setjmp/longjmp 跨函数落点
+var LJSN: i64 = 0 - 1;       # v1.1304: mo_setjmp 代码段标签（-1=未生成）
+var LJLN: i64 = 0 - 1;       # v1.1304: mo_longjmp 代码段标签
+var JBREQ: i64 = 0;          # v1.1304: 程序用了 try → 末尾发射两个 runtime 函数
+var JSEM: i64 = 0;           # v1.1304: setjmp 函数体已发射标志
+var JLEM: i64 = 0;           # v1.1304: longjmp 函数体已发射标志
+var JBAA: i64 = 0;           # v1.1304: 运行时 JBACT（try 活跃标志）数据段地址
+var JBEA: i64 = 0;           # v1.1304: 运行时 JBENV（当前 env 指针槽）数据段地址
 var ErrS: [64] i64 = 0;      # v1.1175 每个 try 层的 errcode 槽地址（数据段）    # v1.1172 编译期 catch 标签栈（TryLS[depth-1] = 当前 catch label）
 var K_SRCBASE: i64 = 216;
 var K_NFILE: i64 = 224;
@@ -1225,6 +1233,7 @@ fn g_lea_rsi_local(off: i64) -> i64 {
 }
 fn g_movabs_rsi(a: i64) -> i64 { ops2(0x48, 0xbe); emit8(a); return 0; }
 fn g_movabs_rcx(a: i64) -> i64 { ops2(0x48, 0xb9); emit8(a); return 0; }
+fn g_movabs_rdi(a: i64) -> i64 { ops2(0x48, 0xbf); emit8(a); return 0; }   # v1.1304
 fn g_rbx_from_rsi() -> i64 { ops3(0x48, 0x8b, 0x1e); return 0; }
 fn g_rbx_to_rax() -> i64 { ops3(0x48, 0x89, 0x18); return 0; }
 fn g_add_rax8() -> i64 { ops3(0x48, 0x83, 0xc0); emit1(8); return 0; }
@@ -5473,16 +5482,8 @@ fn parse_primary() -> i64 {
                 ops2(0x48, 0xbe); emit8(paddr);
                 ops3(0x48, 0xc7, 0xc2); emit4(plen);
                 ops2(0x0f, 0x05);
-                # 错误码 2 → 当前 try 的 errslot；跳最近 catch / 全局 panic
-                let td2: i64 = gv(K_TRYD);
-                if td2 > 0 {
-                    g_movabs_rax(2);
-                    g_movabs_rcx(load64(ErrS + (td2 - 1) * 8));
-                    ops3(0x48, 0x89, 0x01);
-                    emit_jmp(load64(TryLS + (td2 - 1) * 8));
-                } else {
-                    emit_jmp(panic_label());
-                }
+                # v1.1304: 错误码 2 —— try 深度 > 0 时调 mo_longjmp 跨函数落 catch
+                emit_throw_now(2);
                 place_label(lok);
                 R_ETY = ty_int();
                 return 0;
@@ -5504,16 +5505,8 @@ fn parse_primary() -> i64 {
                 ops2(0x48, 0xbe); emit8(paddr);
                 ops3(0x48, 0xc7, 0xc2); emit4(plen);
                 ops2(0x0f, 0x05);
-                # 错误码 2 → 当前 try 的 errslot；跳最近 catch / 全局 panic
-                let td: i64 = gv(K_TRYD);
-                if td > 0 {
-                    g_movabs_rax(2);
-                    g_movabs_rcx(load64(ErrS + (td - 1) * 8));
-                    ops3(0x48, 0x89, 0x01);
-                    emit_jmp(load64(TryLS + (td - 1) * 8));
-                } else {
-                    emit_jmp(panic_label());
-                }
+                # v1.1304: 错误码 2 —— try 深度 > 0 时调 mo_longjmp 跨函数落 catch
+                emit_throw_now(2);
                 R_ETY = ty_int();
                 return 0;
             }
@@ -5870,7 +5863,7 @@ if streq(scratch1(), "f64") == 1 {
                     ops3(0x4c, 0x29, 0xc9);          # sub rcx, r9
                     ops3(0x48, 0xf7, 0xd9);          # neg rcx → len
                     ops3(0x48, 0x81, 0xf9); emit4(1024);   # cmp rcx, 1024
-                    emit_jcc(0x87, panic_label());   # ja（无符号, 负=巨 ✓）
+                    if emit_try_throw(0x87, 1) == 0 { emit_jcc(0x87, panic_label()); }   # v1.1304
                     # 源地址 rax = 基址 + start
                     if ty_kind(sty8) == 10 { load_sym(sy); }
                     else {
@@ -6042,6 +6035,140 @@ fn panic_label() -> i64 {
         sv(K_PANIC, l);
     }
     return l;
+}
+
+# v1.1304: call rel32 到标签 —— 与 emit_jmp 同款重定位表，但 0xe8 开头
+# 且不可参与 place_label 的死跳转删除（call 不是跳转）。
+fn emit_call_lab(l: i64) -> i64 {
+    emit1(0xe8);
+    let k: i64 = gv(K_NJMP);
+    store64(heap + O_JP + k * 8, gv(K_CLEN));
+    store64(heap + O_JL + k * 8, l);
+    sv(K_NJMP, k + 1);
+    emit4(0);
+    sv(K_PJMP, 0);
+    return 0;
+}
+
+# v1.1304: 发射 mo_setjmp 机器码（rdi=env，返回 0=首过）。
+# 保存 rbx/rbp/r12-r15/rsp 与栈顶返回地址（call 压入）——
+# a64 坑的 x86 侧对应物：call 压栈，所以 [rsp] 就是返回地址 ✓。
+fn emit_setjmp_fn() -> i64 {
+    if JSEM == 1 { return 0; }
+    JSEM = 1;
+    if LJSN < 0 { LJSN = new_label(); }
+    place_label(LJSN);
+    ops3(0x48, 0x89, 0x1f);            # mov [rdi],rbx
+    ops3(0x48, 0x89, 0x6f); emit1(8);  # mov [rdi+8],rbp
+    ops3(0x4c, 0x89, 0x67); emit1(16); # mov [rdi+16],r12
+    ops3(0x4c, 0x89, 0x6f); emit1(24);
+    ops3(0x4c, 0x89, 0x77); emit1(32);
+    ops3(0x4c, 0x89, 0x7f); emit1(40);
+    ops3(0x48, 0x89, 0x67); emit1(48); # mov [rdi+48],rsp
+    ops3(0x48, 0x8b, 0x04); emit1(0x24); # mov rax,[rsp] —— 返回地址
+    ops3(0x48, 0x89, 0x47); emit1(56);   # mov [rdi+56],rax
+    ops3(0x48, 0x31, 0xc0);            # xor rax,rax
+    emit1(0xc3);                       # ret
+    return 0;
+}
+
+# v1.1304: 发射 mo_longjmp 机器码（rdi=env，rsi=code，noreturn）。
+# x86 教训（mo2x 实证）：不用 ret 弹栈 —— jmp *retaddr 直接跳；
+# 恢复 rsp 后 add rsp,8 弹掉重放的返回地址槽（setjmp 首次返回
+# 时已弹过一次，调用者期望的 rsp 是弹后值）。
+fn emit_longjmp_fn() -> i64 {
+    if JLEM == 1 { return 0; }
+    JLEM = 1;
+    if LJLN < 0 { LJLN = new_label(); }
+    place_label(LJLN);
+    ops3(0x48, 0x8b, 0x4f); emit1(56);   # mov rcx,[rdi+56] —— 返回地址
+    ops3(0x48, 0x8b, 0x1f);              # mov rbx,[rdi]
+    ops3(0x48, 0x8b, 0x6f); emit1(8);
+    ops3(0x4c, 0x8b, 0x67); emit1(16);
+    ops3(0x4c, 0x8b, 0x6f); emit1(24);
+    ops3(0x4c, 0x8b, 0x77); emit1(32);
+    ops3(0x4c, 0x8b, 0x7f); emit1(40);
+    ops3(0x48, 0x8b, 0x67); emit1(48);   # mov rsp,[rdi+48]
+    ops3(0x48, 0x83, 0xc4); emit1(8);    # add rsp,8
+    ops3(0x48, 0x89, 0xf0);              # mov rax,rsi —— 错误码
+    ops2(0xff, 0xe1);                    # jmp rcx
+    return 0;
+}
+
+# v1.1304: 懒分配运行时触发槽（JBACT=try 活跃标志、JBENV=当前 env）。
+# 触发点（被调函数里的越界/panic）编译期不知道 try 是否活跃——
+# 必须**运行时判断**：JBACT!=0 → mo_longjmp(JBENV, code)，否则回落 panic。
+fn jb_slots() -> i64 {
+    if JBAA != 0 { return 0; }
+    let d: i64 = gv(K_DLEN);
+    d = (d + 7) / 8 * 8;
+    sv(K_DLEN, d);
+    JBAA = 268435456 + d;
+    let w: i64 = 0;
+    while w < 8 { dbyte(0); w = w + 1; }
+    let d2: i64 = gv(K_DLEN);
+    d2 = (d2 + 7) / 8 * 8;
+    sv(K_DLEN, d2);
+    JBEA = 268435456 + d2;
+    w = 0;
+    while w < 8 { dbyte(0); w = w + 1; }
+    return 0;
+}
+
+# v1.1304: 条件错误触发。运行时判断（pushfq 保标志，test JBACT）：
+# JBACT!=0 → mo_longjmp(JBENV, code) —— 跨函数（被调函数里的越界/
+# panic）也能落回调用者的 catch；否则恢复标志走原 jcc→panic_label。
+fn emit_try_throw(cc: i64, code: i64) -> i64 {
+    JBREQ = 1;
+    jb_slots();
+    if LJSN < 0 { LJSN = new_label(); }
+    if LJLN < 0 { LJLN = new_label(); }
+    let lno: i64 = new_label();
+    let lth: i64 = new_label();
+    let lct: i64 = new_label();
+    emit1(0x9c);                        # pushfq —— 保存触发点标志
+    emit1(0x50);                        # push rax —— rax 是触发点数据（元素值），必须保
+    ops2(0x48, 0xb8); emit8(JBAA);      # movabs rax,&JBACT
+    ops3(0x48, 0x8b, 0x00);             # mov rax,[rax]
+    ops3(0x48, 0x85, 0xc0);             # test rax,rax
+    emit_jcc(0x84, lno);                # je → 无 try：走 panic 判断
+    emit1(0x58);                        # pop rax
+    emit1(0x9d);                        # popfq
+    emit_jcc(cc, lth);                  # 活跃：条件成立才 throw（合法索引不触发！）
+    emit_jmp(lct);                      # 条件不成立 → 继续
+    place_label(lno);
+    emit1(0x58);                        # pop rax —— 恢复数据
+    emit1(0x9d);                        # popfq —— 恢复标志
+    emit_jcc(cc, panic_label());        # 无 try：原路径
+    emit_jmp(lct);                      # 条件不成立 → 继续（跳过 thunk）
+    place_label(lth);
+    ops2(0x48, 0xbf); emit8(JBEA);      # movabs rdi,&JBENV
+    ops3(0x48, 0x8b, 0x3f);             # mov rdi,[rdi]
+    g_movabs_rsi(code);
+    emit_call_lab(LJLN);                # 不返回
+    place_label(lct);
+    return 1;
+}
+
+# v1.1304: 顺序执行的错误触发（panic 内建等）：运行时 JBACT 判断，
+# 活跃 → mo_longjmp；否则跳全局 panic。
+fn emit_throw_now(code: i64) -> i64 {
+    JBREQ = 1;
+    jb_slots();
+    if LJSN < 0 { LJSN = new_label(); }
+    if LJLN < 0 { LJLN = new_label(); }
+    let lp: i64 = new_label();
+    ops2(0x48, 0xb8); emit8(JBAA);      # movabs rax,&JBACT
+    ops3(0x48, 0x8b, 0x00);             # mov rax,[rax]
+    ops3(0x48, 0x85, 0xc0);             # test rax,rax
+    emit_jcc(0x84, lp);                 # je → 无 try，全局 panic
+    ops2(0x48, 0xbf); emit8(JBEA);
+    ops3(0x48, 0x8b, 0x3f);             # mov rdi,[rdi]
+    g_movabs_rsi(code);
+    emit_call_lab(LJLN);
+    place_label(lp);
+    emit_jmp(panic_label());
+    return 1;
 }
 
 # 把 "mo: index out of bounds\n"（24 字节）写进输出数据段，返回地址。
@@ -6250,7 +6377,7 @@ fn index_addr(s: i64) -> i64 {
                 place_label(sk9);
                 ops2(0x48, 0x3d);
                 emit4(ne);
-                emit_jcc(0x83, panic_label());
+                if emit_try_throw(0x83, 1) == 0 { emit_jcc(0x83, panic_label()); }   # v1.1304
             }
         }
     }
@@ -6302,7 +6429,7 @@ fn index_addr(s: i64) -> i64 {
         if ty_b(ct) <= 2147483647 {
             let ne2: i64 = ty_b(ct);
             ops2(0x48, 0x3d); emit4(ne2);
-            emit_jcc(0x83, panic_label());
+            if emit_try_throw(0x83, 1) == 0 { emit_jcc(0x83, panic_label()); }   # v1.1304
         }
         g_mul_imm(ty_size(elem_type(ct)));  # 内层元素尺寸（行址 + 元素偏移）
         g_push_rax();
@@ -16811,6 +16938,9 @@ fn main() -> i64 {
     # 有语法错误（软恢复后）仍生成 elf，让错误行之后的正确代码照常运行；
     # 退出码由调用方按 ERR_N 判 1。
     emit_panic();
+    # v1.1304: 用了 try 就必须发射 mo_setjmp/mo_longjmp
+    # （parse_try 已按需发射，这里兜底：只有 try 没有 OOB/panic 触发点的程序）
+    if JBREQ == 1 { emit_setjmp_fn(); emit_longjmp_fn(); }
     resolve_defp();
     resolve_lambdas();
     resolve_all();
@@ -18296,6 +18426,13 @@ fn parse_try() -> i64 {
     let slot: i64 = 268435456 + dl;
     let w: i64 = 0;
     while w < 8 { dbyte(0); w = w + 1; }
+    # v1.1304: jmp_buf 槽（64B）—— mo_setjmp/mo_longjmp 跨函数落点
+    let djb: i64 = gv(K_DLEN);
+    djb = (djb + 7) / 8 * 8;
+    sv(K_DLEN, djb);
+    store64(TryJB + td * 8, 268435456 + djb);
+    let wj: i64 = 0;
+    while wj < 64 { dbyte(0); wj = wj + 1; }
     # v1.1175: errcode 槽（panic 语句写 2；越界写 1）
     let dl2: i64 = gv(K_DLEN);
     dl2 = (dl2 + 7) / 8 * 8;
@@ -18307,6 +18444,26 @@ fn parse_try() -> i64 {
     # 进入：movabs rax, slot; mov [rax], rsp   （48 b8 imm64 / 48 89 20）
     ops2(0x48, 0xb8); emit8(slot);
     ops3(0x48, 0x89, 0x20);
+    JBREQ = 1;
+    jb_slots();
+    # v1.1304: 进入 try —— JBACT=1、JBENV=本层 env（跨函数触发点运行时用）
+    ops2(0x48, 0xb8); emit8(JBAA);
+    g_movabs_rcx(1);
+    ops3(0x48, 0x89, 0x08);             # mov [rax],rcx
+    ops2(0x48, 0xb8); emit8(JBEA);
+    g_movabs_rcx(268435456 + djb);
+    ops3(0x48, 0x89, 0x08);             # mov [rax],rcx
+    # v1.1304: runtime 函数只在程序末发射（emit_call_lab 的 rel32 由
+    # place_label 修补——标签必须 place 在 call 之后；parse_try 里
+    # 先发射会导致后向 call 的 rel32 永不 patch → SEGV，实测踩坑）。
+    if LJSN < 0 { LJSN = new_label(); }
+    if LJLN < 0 { LJLN = new_label(); }
+    # v1.1304: rax = mo_setjmp(env)；rax!=0 → longjmp 落地，进 catch
+    g_movabs_rdi(268435456 + djb);
+    emit_call_lab(LJSN);
+    ops3(0x48, 0x83, 0xf8); emit1(0);      # cmp rax,0
+    let lland: i64 = new_label();
+    emit_jcc(0x85, lland);                 # jne → longjmp 落点
     # 编译期：压 catch 栈
     let cl: i64 = new_label();
     store64(TryLS + td * 8, cl);
@@ -18316,6 +18473,20 @@ fn parse_try() -> i64 {
     sv(K_TRYD, td);
     let le: i64 = new_label();
     emit_jmp(le);                       # A 正常结束 → 跳过 catch
+    # v1.1304: longjmp 落点 —— JBACT=1、JBENV 恢复为本层 env（深层
+    # 触发时 JBENV 还是内层残值），errslot = 错误码（rax），再进 catch
+    place_label(lland);
+    emit1(0x50);                        # push rax —— rax=longjmp 错误码，下面的槽维护会毁它
+    ops2(0x48, 0xb8); emit8(JBAA);
+    g_movabs_rcx(1);
+    ops3(0x48, 0x89, 0x08);
+    ops2(0x48, 0xb8); emit8(JBEA);
+    g_movabs_rcx(load64(TryJB + td * 8));
+    ops3(0x48, 0x89, 0x08);
+    emit1(0x58);                        # pop rax —— 恢复错误码
+    g_movabs_rcx(load64(ErrS + td * 8));
+    ops3(0x48, 0x89, 0x01);             # mov [rcx],rax
+    emit_jmp(cl);
     place_label(cl);
     # 恢复 rsp：movabs rax, slot; mov rsp, [rax]
     ops2(0x48, 0xb8); emit8(slot);
@@ -18364,6 +18535,19 @@ fn parse_try() -> i64 {
     }
     sv(K_DEPTH, pd);
     parse_block(d);
+    # v1.1304: 出口（正常/caught 汇合处）—— 恢复外层 try 的运行时状态
+    if td > 0 {
+        ops2(0x48, 0xb8); emit8(JBAA);
+        g_movabs_rcx(1);
+        ops3(0x48, 0x89, 0x08);
+        ops2(0x48, 0xb8); emit8(JBEA);
+        g_movabs_rcx(load64(TryJB + (td - 1) * 8));
+        ops3(0x48, 0x89, 0x08);
+    } else {
+        ops2(0x48, 0xb8); emit8(JBAA);
+        g_movabs_rcx(0);
+        ops3(0x48, 0x89, 0x08);
+    }
     place_label(le);
     return 0;
 }
