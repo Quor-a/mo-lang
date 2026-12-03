@@ -208,7 +208,7 @@ let HW: [16] i64 = 0;          # 历史写指针
 let HC: [16] i64 = 0;          # 历史行数
 let VIEW: [16] i64 = 0;        # 回看偏移（0=实时）
 
-fn spawn_pane(slot: i64) -> i64 {
+fn spawn_pane(slot: i64, keep: i64) -> i64 {
     let sp: [128] byte = 0;
     let mp: [8] i64 = 0;
     if pty_open(&mp, &sp) < 0 { print("打开 pty 失败\n"); return -1; }
@@ -247,14 +247,16 @@ fn spawn_pane(slot: i64) -> i64 {
     store64(&PM + slot * 8, load64(&mp));
     store64(&PP + slot * 8, pid);
     store64(&PL + slot * 8, 0);
-    let gi: i64 = 0;
-    while gi < 65536 { store8(&GRID + slot * 65536 + gi, 0); gi = gi + 1; }
-    gi = 0;
-    while gi < 131072 { store8(&HIST + slot * 131072 + gi, 0); gi = gi + 1; }
-    store64(&ALT + slot * 8, 0);
-    store64(&HW + slot * 8, 0);
-    store64(&HC + slot * 8, 0);
-    store64(&VIEW + slot * 8, 0);
+    if keep == 0 {
+        let gi: i64 = 0;
+        while gi < 65536 { store8(&GRID + slot * 65536 + gi, 0); gi = gi + 1; }
+        gi = 0;
+        while gi < 131072 { store8(&HIST + slot * 131072 + gi, 0); gi = gi + 1; }
+        store64(&ALT + slot * 8, 0);
+        store64(&HW + slot * 8, 0);
+        store64(&HC + slot * 8, 0);
+        store64(&VIEW + slot * 8, 0);
+    }
     set_nonblock(load64(&PM + slot * 8));
     return 0;
 }
@@ -266,6 +268,8 @@ let SB: [16] i64 = 0;          # 滚动区下边界
 let ZOOM: [8] i64 = 0;        # 焦点 pane 临时全屏
 let W: [8] i64 = 0;
 let WN: [8] i64 = 0;
+let LOADED: [8] i64 = 0;
+let SAVEC: [8] i64 = 0;
 let PN: [8] i64 = 0;          # pane 数量 1..4
 let FMT: [8] i64 = 0;         # 分屏方向 1 竖 / 2 横
 let RC: [16] i64 = 0;          # 每 pane 起始列
@@ -911,6 +915,123 @@ fn render(c: i64) -> i64 {
     return 0;
 }
 
+fn state_path(name: i64, dst: i64) -> i64 {
+    strcpy(dst, "/tmp/mux-");
+    strcat(dst, name);
+    strcat(dst, ".state");
+    return 0;
+}
+
+fn rd_full(fd: i64, buf: i64, len: i64) -> i64 {
+    let got: i64 = 0;
+    while got < len {
+        let r: i64 = syscall(SN_READ, fd, buf + got, len - got, 0, 0, 0);
+        if r <= 0 { return got; }
+        got = got + r;
+    }
+    return got;
+}
+
+fn wr_full(fd: i64, buf: i64, len: i64) -> i64 {
+    let put: i64 = 0;
+    while put < len {
+        let r: i64 = syscall(SN_WRITE, fd, buf + put, len - put, 0, 0, 0);
+        if r <= 0 { return put; }
+        put = put + r;
+    }
+    return put;
+}
+
+fn meta_build(m: i64) -> i64 {
+    store64(m, 1296397140);
+    store64(m + 8, load64(&WN));
+    store64(m + 16, load64(&W));
+    let k: i64 = 0;
+    while k < 4 {
+        store64(m + 24 + k * 8, load64(&PN + k * 8));
+        store64(m + 56 + k * 8, load64(&FMT + k * 8));
+        store64(m + 88 + k * 8, load64(&FOC + k * 8));
+        store64(m + 120 + k * 8, load64(&ZOOM + k * 8));
+        k = k + 1;
+    }
+    k = 0;
+    while k < 16 {
+        store64(m + 152 + k * 8, load64(&HW + k * 8));
+        store64(m + 280 + k * 8, load64(&HC + k * 8));
+        store64(m + 408 + k * 8, load64(&VIEW + k * 8));
+        store64(m + 536 + k * 8, load64(&ALT + k * 8));
+        store64(m + 664 + k * 8, load64(&GR + k * 8));
+        store64(m + 792 + k * 8, load64(&GC + k * 8));
+        store64(m + 920 + k * 8, load64(&GATTR + k * 8));
+        k = k + 1;
+    }
+    return 1048;
+}
+
+fn state_save() -> i64 {
+    let sp: [128] byte = 0;
+    state_path(&SESSNAME, &sp);
+    let fd: i64 = syscall(SN_OPEN, &sp, 577, 420, 0, 0, 0);
+    if fd < 0 { return -1; }
+    let m: [1088] byte = 0;
+    meta_build(&m);
+    wr_full(fd, &m, 1048);
+    wr_full(fd, &GRID, 1048576);
+    wr_full(fd, &HIST, 2097152);
+    cclose(fd);
+    return 0;
+}
+
+fn state_load() -> i64 {
+    let sp: [128] byte = 0;
+    state_path(&SESSNAME, &sp);
+    let fd: i64 = syscall(SN_OPEN, &sp, 0, 0, 0, 0, 0);
+    if fd < 0 { return 0; }
+    let m: [1088] byte = 0;
+    if rd_full(fd, &m, 1048) < 1048 { cclose(fd); return 0; }
+    if load64(&m) != 1296397140 { cclose(fd); return 0; }
+    let wn: i64 = load64(&m + 8);
+    if wn < 1 { wn = 1; }
+    if wn > 4 { wn = 4; }
+    store64(&WN, wn);
+    let w0: i64 = load64(&m + 16);
+    if w0 < 0 { w0 = 0; }
+    if w0 >= wn { w0 = wn - 1; }
+    store64(&W, w0);
+    let k: i64 = 0;
+    while k < 4 {
+        store64(&PN + k * 8, load64(&m + 24 + k * 8));
+        store64(&FMT + k * 8, load64(&m + 56 + k * 8));
+        store64(&FOC + k * 8, load64(&m + 88 + k * 8));
+        store64(&ZOOM + k * 8, load64(&m + 120 + k * 8));
+        k = k + 1;
+    }
+    k = 0;
+    while k < 4 {
+        if load64(&PN + k * 8) < 1 { store64(&PN + k * 8, 1); }
+        if load64(&PN + k * 8) > 4 { store64(&PN + k * 8, 4); }
+        if load64(&FOC + k * 8) >= load64(&PN + k * 8) { store64(&FOC + k * 8, load64(&PN + k * 8) - 1); }
+        if load64(&FMT + k * 8) < 1 { store64(&FMT + k * 8, 1); }
+        k = k + 1;
+    }
+    k = 0;
+    while k < 16 {
+        store64(&HW + k * 8, load64(&m + 152 + k * 8));
+        store64(&HC + k * 8, load64(&m + 280 + k * 8));
+        store64(&VIEW + k * 8, load64(&m + 408 + k * 8));
+        store64(&ALT + k * 8, load64(&m + 536 + k * 8));
+        store64(&GR + k * 8, load64(&m + 664 + k * 8));
+        store64(&GC + k * 8, load64(&m + 792 + k * 8));
+        store64(&GATTR + k * 8, load64(&m + 920 + k * 8));
+        k = k + 1;
+    }
+    rd_full(fd, &GRID, 1048576);
+    rd_full(fd, &HIST, 2097152);
+    cclose(fd);
+    store64(&LOADED, 1);
+    return 1;
+}
+
 fn mp_copy(from: i64, to: i64) -> i64 {
     let i: i64 = 0;
     let fb: i64 = from * 65536;
@@ -1047,7 +1168,7 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
         let v: i64 = atoi(&cmd + 6);
         let pn: i64 = load64(&PN + ww * 8);
         if pn < 4 {
-            spawn_pane(p0 + pn);
+            spawn_pane(p0 + pn, 0);
             store64(&PN + ww * 8, pn + 1);
             store64(&FOC + ww * 8, pn);
         }
@@ -1062,7 +1183,7 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
             store64(&FOC + wn * 8, 0);
             store64(&ZOOM + wn * 8, 0);
             store64(&W, wn);
-            spawn_pane(wn * 4);
+            spawn_pane(wn * 4, 0);
             store64(&WN, wn + 1);
             set_split_size();
             store64(&DIRTY, 1);
@@ -1159,11 +1280,13 @@ fn serve(c: i64) -> i64 {
     set_nonblock(c);
     store64(&ROWS, 24);
     store64(&COLS, 80);
-    store64(&W, 0);
-    store64(&WN, 1);
-    store64(&PN, 1);
-    store64(&FMT, 1);
-    store64(&FOC, 0);
+    if load64(&LOADED) == 0 {
+        store64(&W, 0);
+        store64(&WN, 1);
+        store64(&PN, 1);
+        store64(&FMT, 1);
+        store64(&FOC, 0);
+    }
     store64(&IBN, 0);
     set_split_size();
     render(c);
@@ -1197,6 +1320,11 @@ fn serve(c: i64) -> i64 {
             render(c);
             store64(&DIRTY, 0);
         }
+        store64(&SAVEC, load64(&SAVEC) + 1);
+        if load64(&SAVEC) > 200 {
+            store64(&SAVEC, 0);
+            state_save();
+        }
         sleep_ms(8);
     }
     return 0;
@@ -1207,6 +1335,7 @@ fn session_loop(lfd: i64) -> i64 {
         let c: i64 = syscall(SN_ACCEPT, lfd, 0, 0, 0, 0, 0);
         if c < 0 { sleep_ms(20); continue; }
         serve(c);
+        state_save();
         cclose(c);
     }
     return 0;
@@ -1440,7 +1569,36 @@ fn cmd_new(name: i64) -> i64 {
     if un_bind(fd, &sp) < 0 { print("bind 失败\n"); return 1; }
     syscall(SN_LISTEN, fd, 4, 0, 0, 0, 0);
     strcpy(&SESSNAME, name);
-    spawn_pane(0);
+    let has: i64 = state_load();
+    if has == 0 {
+        store64(&W, 0);
+        store64(&WN, 1);
+        store64(&PN, 1);
+        store64(&PN + 8, 1);
+        store64(&PN + 16, 1);
+        store64(&PN + 24, 1);
+        store64(&FMT, 1);
+        store64(&FMT + 8, 1);
+        store64(&FMT + 16, 1);
+        store64(&FMT + 24, 1);
+        store64(&FOC, 0);
+        store64(&FOC + 8, 0);
+        store64(&FOC + 16, 0);
+        store64(&FOC + 24, 0);
+        store64(&ZOOM, 0);
+        store64(&ZOOM + 8, 0);
+        store64(&ZOOM + 16, 0);
+        store64(&ZOOM + 24, 0);
+    }
+    let wk: i64 = 0;
+    while wk < load64(&WN) {
+        let pk: i64 = 0;
+        while pk < load64(&PN + wk * 8) {
+            spawn_pane(wk * 4 + pk, has);
+            pk = pk + 1;
+        }
+        wk = wk + 1;
+    }
     let pid: i64 = syscall(SN_FORK, 0, 0, 0, 0, 0, 0);
     if pid > 0 {
         print("会话 ");
@@ -1485,7 +1643,7 @@ fn cmd_kill(name: i64) -> i64 {
 }
 
 fn cmd_run() -> i64 {
-    spawn_pane(0);
+    spawn_pane(0, 0);
     set_nonblock(0);
     while 1 {
         let n: i64 = cread(load64(&PM), &GB, 4096);
