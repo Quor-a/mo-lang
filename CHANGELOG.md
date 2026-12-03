@@ -34,6 +34,20 @@
   duplicate definition（rc=1 干净退出，非崩溃）——import 循环
   检测另立板块
 
+### v1.1304a —— 触发点门控（HASTRY 预扫描）+ 大文件假 syntax error 根治
+- 根因：emit 与 parse 交错——只要 emit 阶段执行 emit_try_throw
+  （即使程序根本没用 try，源码里出现"try"字样也算），编译大文件
+  即污染编译器自身解析状态 → mo2x.mo（442KB/10173 行）假
+  "6109:11 syntax error"，且删任意 9801-9950 行段即消失（多触发点、
+  位置相关）。二分定位：撤 3 个 emit_try_throw 调用点即愈。
+- 修复：源码预扫描 src_scan_try()（状态机跳 # 注释与 " 字符串，
+  token 边界匹配 try）→ HASTRY 门控 emit_try_throw；无 try 程序
+  输出与 v1.1303 逐字节一致。第一版内联预扫描因坑㉗类静默失效
+  （HASTRY 误报 1），拆独立 fn 后修复——预扫描误报不安全（不是
+  "多发无害"），必须精确。
+- 实测：mo2x 重编 ✓；tests 526/526；try0-5/352 全绿；str.mo rc=1
+  干净退出。
+
 ## v1.1303.0 —— try/catch arm64（内联汇编 setjmp/longjmp）
 
 - **mo2x setjmp/longjmp 改内联汇编自实现**（用户指定）：弃

@@ -292,6 +292,7 @@ var TryJB: [64] i64 = 0;     # v1.1304: 每层 try 的 jmp_buf（数据段 64B�
 var LJSN: i64 = 0 - 1;       # v1.1304: mo_setjmp 代码段标签（-1=未生成）
 var LJLN: i64 = 0 - 1;       # v1.1304: mo_longjmp 代码段标签
 var JBREQ: i64 = 0;          # v1.1304: 程序用了 try → 末尾发射两个 runtime 函数
+var HASTRY: i64 = 0;         # v1.1304a: 源码出现过 try → 触发点才走 dispatch（无 try 程序输出与 v1.1303 逐字节一致）
 var JSEM: i64 = 0;           # v1.1304: setjmp 函数体已发射标志
 var JLEM: i64 = 0;           # v1.1304: longjmp 函数体已发射标志
 var JBAA: i64 = 0;           # v1.1304: 运行时 JBACT（try 活跃标志）数据段地址
@@ -678,6 +679,47 @@ var ERR_LN: [16] i64 = 0;
 var ERR_CL: [16] i64 = 0;
 var ERR_P: [16] i64 = 0;    # 出错源码位置
 var ERR_DUP: i64 = 0;       # 同一位置重复报错计数（防死循环）
+
+# v1.1304a: 源码预扫描——跳过 # 注释与 " 字符串，找 token 边界的 try。
+fn src_scan_try() -> i64 {
+    let sn: i64 = gv(K_SRCLEN);
+    let si: i64 = 0;
+    let sst: i64 = 0;
+    let found: i64 = 0;
+    while si < sn {
+        let sc: i64 = load8(heap + O_SRC + si);
+        if sst == 1 {
+            if sc == 10 { sst = 0; }
+            si = si + 1;
+            continue;
+        }
+        if sst == 2 {
+            if sc == 92 { si = si + 2; continue; }
+            if sc == 34 { sst = 0; }
+            si = si + 1;
+            continue;
+        }
+        if sc == 35 { sst = 1; si = si + 1; continue; }
+        if sc == 34 { sst = 2; si = si + 1; continue; }
+        if sc == 116 && si + 3 <= sn {
+            if load8(heap + O_SRC + si + 1) == 114 && load8(heap + O_SRC + si + 2) == 121 {
+                let qb: i64 = load8(heap + O_SRC + si - 1);
+                let qa: i64 = load8(heap + O_SRC + si + 3);
+                if is_aln(qb) == 0 && is_aln(qa) == 0 { found = 1; }
+            }
+        }
+        si = si + 1;
+    }
+    return found;
+}
+
+fn is_aln(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return 1; }
+    if c >= 65 && c <= 90 { return 1; }
+    if c >= 97 && c <= 122 { return 1; }
+    if c == 95 { return 1; }
+    return 0;
+}
 
 fn syntax_error() -> i64 {
     if ERR_N > 0 && ERR_P[ERR_N - 1] == gv(K_POS) {
@@ -6119,6 +6161,7 @@ fn jb_slots() -> i64 {
 # JBACT!=0 → mo_longjmp(JBENV, code) —— 跨函数（被调函数里的越界/
 # panic）也能落回调用者的 catch；否则恢复标志走原 jcc→panic_label。
 fn emit_try_throw(cc: i64, code: i64) -> i64 {
+    if HASTRY == 0 { return 0; }   # 源码没用 try：不发射 dispatch（否则大文件假 syntax error，mo2x 实证）
     JBREQ = 1;
     jb_slots();
     if LJSN < 0 { LJSN = new_label(); }
@@ -16836,6 +16879,16 @@ fn main() -> i64 {
     let n: i64 = syscall(0, fd, heap + O_SRC, 4194303, 0, 0, 0);
     syscall(3, fd, 0, 0, 0, 0, 0);
     sv(K_SRCLEN, n);
+    # v1.1304a: 预扫描主文件源码是否含 try（token 边界判定）。
+    # emit 与 parse 交错——等 parse_try 置 HASTRY 时，先于 try 定义的
+    # 函数已发射完（try4/try5 实证 catch 失效），必须在发射前定夺。
+    # 误报（字符串/注释里的 try）只会多发 dispatch，运行时 JBACT=0
+    # 走原 panic 路径，方向安全。
+    HASTRY = 0;
+    # 状态机跳过 # 行注释与 " 字符串（含转义），只在代码态匹配 try。
+    # 误报不安全：dispatch 一旦发射，编译大文件即触发污染（mo2x 实证）。
+    # 逻辑拆成独立 fn（坑㉗类：大函数内多局部 + 嵌套 if 曾静默失效）。
+    HASTRY = src_scan_try();
     sv(K_POS, 0);
     sv(K_LINE, 1);
     sv(K_COL, 1);
@@ -18412,6 +18465,7 @@ fn parse_component() -> i64 {
 # ⚠️ 跨函数 panic（被调函数越界）不经过调用者的 catch —— 栈帧未清，
 # 仍走全局 panic 例程 exit(1)。
 fn parse_try() -> i64 {
+    HASTRY = 1;
     if gv(K_DEPTH) == 0 {
         return err_atp("try only allowed inside a function", gv(K_PLINE), gv(K_PCOL), gv(K_PPOS));
     }
