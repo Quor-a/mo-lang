@@ -801,6 +801,248 @@ fn cmd_info(name: i64) -> i64 {
     return 0;
 }
 
+
+# ---------------------------------------------------------------- 仓库 / 状态 / 打包
+# 这些子命令此前只有 bash 版（靠 tar/awk/sed 拼 index.tsv）。这里全部用墨语言做：
+# 目录现扫 + 真 tar 打包 + 真 gzip 压缩。index.tsv 这一层被取消了 —— 只有 3 个包时，
+# 维护一份可能过期的索引收益为负，现扫永远是真的。
+var PKC: i64 = 0;
+var PKN: [256] byte = 0;
+var PKP: [8192] byte = 0;
+var PKPP: i64 = 0;
+var PKSN: [4096] byte = 0;
+var PKSNP: i64 = 0;
+var PKSO: [512] i64 = 0;
+var PKSC: i64 = 0;
+var PKL: [256 * 8] i64 = 0;
+var PKLN: i64 = 0;
+var PKM: [8192] byte = 0;
+var PKNM: [256] byte = 0;
+var PKVR: [256] byte = 0;
+var PKOUT: [512] byte = 0;
+
+fn pk_path(rel: i64, nm: i64, base: i64) -> i64 {
+    let n: i64 = 0;
+    let isroot: i64 = 0;
+    if load8(rel) == 46 && load8(rel + 1) == 0 { isroot = 1; }
+    let i: i64 = 0;
+    if isroot == 0 {
+        while load8(rel + i) != 0 { store8(&PKP + base + i, load8(rel + i)); i = i + 1; }
+        store8(&PKP + base + i, 47);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while load8(nm + j) != 0 { store8(&PKP + base + i + j, load8(nm + j)); j = j + 1; }
+    store8(&PKP + base + i + j, 0);
+    PKPP = base + i + j + 1;
+    return base;
+}
+
+# 两阶段遍历：lib/dir 的 getdents 是单例状态，递归里直接 dir_next 会把父层游标冲掉。
+# 所以先把本层名字快照进池，关目录，再逐个下钻。
+fn pk_walk(rel: i64, depth: i64, base: i64) -> i64 {
+    if depth > 8 { return 0; }
+    let d: i64 = dir_open(rel);
+    if d < 0 { return 0; }
+    PKSC = 0;
+    let on: i64 = 0;
+    while on == 0 {
+        let r: i64 = dir_next(&PKN, 0);
+        if r <= 0 { on = 1; } else {
+            if strcmp(&PKN, ".") != 0 && strcmp(&PKN, "..") != 0 {
+                if PKSC < 120 {
+                    PKSO[base + PKSC] = PKSNP;
+                    let i: i64 = 0;
+                    while load8(&PKN + i) != 0 {
+                        store8(&PKSN + PKSNP + i, load8(&PKN + i));
+                        i = i + 1;
+                    }
+                    store8(&PKSN + PKSNP + i, 0);
+                    PKSNP = PKSNP + i + 1;
+                    PKSC = PKSC + 1;
+                }
+            }
+        }
+    }
+    dir_close();
+    let cnt: i64 = PKSC;
+    let k: i64 = 0;
+    while k < cnt {
+        let off: i64 = pk_path(rel, &PKSN + PKSO[base + k], PKPP);
+        let p: i64 = &PKP + off;
+        if is_dir(p) == 1 {
+            pk_walk(p, depth + 1, PKPP);
+        } else {
+            if PKLN < 256 {
+                PKL[PKLN] = p;
+                PKLN = PKLN + 1;
+            }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn pk_mf(mf: i64, key: i64, out: i64) -> i64 {
+    let n: i64 = strlen(mf);
+    let kl: i64 = strlen(key);
+    let i: i64 = 0;
+    while i < n {
+        if i == 0 || load8(mf + i - 1) == 10 {
+            let j: i64 = 0;
+            let m: i64 = 1;
+            while j < kl {
+                if load8(mf + i + j) != load8(key + j) { m = 0; j = kl; } else { j = j + 1; }
+            }
+            if m == 1 && load8(mf + i + kl) == 61 {
+                let v0: i64 = i + kl + 1;
+                let q: i64 = v0;
+                let w: i64 = 0;
+                let st: i64 = 0;
+                while st == 0 {
+                    if q >= n { st = 1; } else {
+                        if load8(mf + q) == 10 { st = 1; } else {
+                            let c: i64 = load8(mf + q);
+                            if c != 34 { store8(out + w, c); w = w + 1; }
+                            q = q + 1;
+                        }
+                    }
+                }
+                store8(out + w, 0);
+                return w;
+            }
+        }
+        i = i + 1;
+    }
+    store8(out, 0);
+    return 0;
+}
+
+fn pk_count_mpk(rd: i64) -> i64 {
+    PKC = 0;
+    if dir_open(rd) < 0 { return 0; }
+    let on: i64 = 0;
+    while on == 0 {
+        let r: i64 = dir_next(&PKN, 0);
+        if r <= 0 { on = 1; } else {
+            if is_mpk(&PKN) == 1 { PKC = PKC + 1; }
+        }
+    }
+    dir_close();
+    return PKC;
+}
+
+fn cmd_repo() -> i64 {
+    let rd: [1024] byte = 0;
+    pj3(&rd, &ROOT, "/usr/lib/motoko/repo", "");
+    if dir_open(&rd) < 0 { print("仓库为空\n"); return 0; }
+    let fp: [1024] byte = 0;
+    print("仓库：");
+    print(&rd);
+    print_nl();
+    let on: i64 = 0;
+    let hits: i64 = 0;
+    while on == 0 {
+        let r: i64 = dir_next(&PKN, 0);
+        if r <= 0 { on = 1; } else {
+            if is_mpk(&PKN) == 1 {
+                pj3(&fp, &rd, "/", &PKN);
+                let sz: i64 = fs_file_size(&fp);
+                print("  ");
+                print(&PKN);
+                print("   ");
+                print_i64(sz);
+                print(" B\n");
+            }
+        }
+    }
+    dir_close();
+    return 0;
+}
+
+
+var PKR: [1024] byte = 0;
+var PKQ: [1024] byte = 0;
+var PKMAN: [1024] byte = 0;
+
+fn cmd_status() -> i64 {
+    let db: i64 = dbpath();
+    let dn: i64 = read_file(db, &PKM, 8000);
+    PKC = 0;
+    if dn > 0 {
+        let i: i64 = 0;
+        while i < dn {
+            if load8(&PKM + i) == 10 { PKC = PKC + 1; }
+            i = i + 1;
+        }
+    }
+    pj3(&PKR, &ROOT, "/usr/lib/motoko/repo", "");
+    print("Motoko 包管理\n");
+    print("  引擎     : motoko pkg（原生 .mpk，自有安装数据库）\n");
+    print("  原生包   : "); print_i64(PKC); print(" 个\n");
+    let nmk: i64 = pk_count_mpk(&PKR);
+    print("  仓库     : "); print(&PKR); print("（"); print_i64(nmk); print(" 个包）\n");
+    pj3(&PKQ, &ROOT, "/opt/compat/deb/root", "");
+    print("  deb 兼容 : ");
+    if is_dir(&PKQ) == 1 { print("已启用"); } else { print("未启用"); }
+    print("（/opt/compat/deb/root）\n");
+    pj3(&PKQ, &ROOT, "/opt/compat/apk/root", "");
+    print("  apk 兼容 : ");
+    if is_dir(&PKQ) == 1 { print("已启用"); } else { print("未启用"); }
+    print("（/opt/compat/apk/root）\n");
+    print("  说明     : apt / dpkg / apk 只是兼容命令，不是 Motoko 的系统包管理器\n");
+    return 0;
+}
+
+fn cmd_reindex() -> i64 {
+    pj3(&PKR, &ROOT, "/usr/lib/motoko/repo", "");
+    let n: i64 = pk_count_mpk(&PKR);
+    print("原生仓库索引：");
+    print_i64(n);
+    print(" 个 .mpk 包（现扫；不再维护 index.tsv —— 索引会过期，扫描不会）\n");
+    return 0;
+}
+
+fn cmd_build(arg: i64) -> i64 {
+    pj3(&PKMAN, arg, "/manifest", "");
+    if fs_file_exists(&PKMAN) == 0 { print("目录缺少 manifest："); print(arg); print_nl(); return 1; }
+    let mn: i64 = read_file(&PKMAN, &PKM, 8000);
+    if mn <= 0 { print("manifest 读不到\n"); return 1; }
+    pk_mf(&PKM, "NAME", &PKNM);
+    pk_mf(&PKM, "VERSION", &PKVR);
+    if load8(&PKNM) == 0 { print("manifest 缺少 NAME\n"); return 1; }
+
+    PKLN = 0; PKPP = 0; PKSNP = 0;
+    store64(&PKL, "manifest");
+    PKLN = 1;
+    if syscall(80, arg, 0, 0, 0, 0, 0) < 0 { print("进不去目录："); print(arg); print_nl(); return 1; }
+    if fs_file_exists("post-install") == 1 {
+        store64(&PKL + PKLN * 8, "post-install");
+        PKLN = PKLN + 1;
+    }
+    pk_walk("payload", 0, 0);
+    if PKLN < 2 { print("payload/ 是空的\n"); syscall(80, "/", 0, 0, 0, 0, 0); return 1; }
+
+    strcpy(&PKOUT, &PKNM); strcat(&PKOUT, "-");
+    if load8(&PKVR) > 0 { strcat(&PKOUT, &PKVR); } else { strcat(&PKOUT, "0"); }
+    strcat(&PKOUT, ".mpk");
+    pj3(&PKR, &ROOT, "/usr/lib/motoko/repo/", &PKOUT);
+    let tp: i64 = "/tmp/.motoko-build.tar";
+    fs_rm(tp);
+    let t1: i64 = tar_pack(tp, &PKL, PKLN);
+    if t1 < 0 { print("打包失败（tar）\n"); syscall(80, "/", 0, 0, 0, 0, 0); return 1; }
+    let g1: i64 = gzip_write(tp, &PKR);
+    fs_rm(tp);
+    if g1 < 0 { print("压缩失败（gzip）\n"); syscall(80, "/", 0, 0, 0, 0, 0); return 1; }
+    print("已生成 ");
+    print(&PKR);
+    print("（");
+    print_i64(PKLN);
+    print(" 个条目）\n");
+    syscall(80, "/", 0, 0, 0, 0, 0);
+    return 0;
+}
+
 fn usage() -> i64 {
     print("用法：motoko-pkg install <包|文件> | list | available | search <词> | info <包> | files <包> | owner <路径> | verify | remove <包>  [--root R]\n");
     return 0;
@@ -844,6 +1086,13 @@ fn main() -> i64 {
         return cmd_owner(arg);
     }
     if strcmp(sub, "verify") == 0 { return cmd_verify(); }
+    if strcmp(sub, "repo") == 0 || strcmp(sub, "available") == 0 { return cmd_repo(); }
+    if strcmp(sub, "status") == 0 { return cmd_status(); }
+    if strcmp(sub, "update") == 0 || strcmp(sub, "reindex") == 0 { return cmd_reindex(); }
+    if strcmp(sub, "build") == 0 {
+        if arg == 0 { return usage(); }
+        return cmd_build(arg);
+    }
     if strcmp(sub, "remove") == 0 {
         if arg == 0 { return usage(); }
         return cmd_remove(arg);

@@ -136,6 +136,8 @@ var TU_PAD: i64 = 0;
 var TU_MODE: i64 = 0;
 var TU_TYPE: i64 = 0;
 
+var TU_DB: [512] byte = 0;
+
 fn tar_unpack(path: i64) -> i64 {
     TU_FD = fopen(path, 0, 0);
     if TU_FD < 0 { return -1; }
@@ -150,6 +152,23 @@ fn tar_unpack(path: i64) -> i64 {
         if TU_TYPE == 53 {                   # '5' 目录
             syscall(83, &TU_HDR, 493, 0, 0, 0, 0);   # mkdir（mo2x → mkdirat）
         } else {
+            # 🔴 父目录可能不在 tar 里（外部 tar 常省略目录条目，只写 "payload/a/b"）。
+            # 不建父目录 → fopen 静默失败 → 返回"解包成功"但文件根本没落地。
+            let sl: i64 = 0;
+            let hi: i64 = 0;
+            while load8(&TU_HDR + hi) != 0 {
+                if load8(&TU_HDR + hi) == 47 { sl = hi; }
+                hi = hi + 1;
+            }
+            if sl > 0 {
+                let j: i64 = 0;
+                while j < sl {
+                    store8(&TU_DB + j, load8(&TU_HDR + j));
+                    j = j + 1;
+                }
+                store8(&TU_DB + sl, 0);
+                fs_mkdir_p(&TU_DB);
+            }
             # mode：低 3 位八进制（7=755 之类）→ fopen mode 传 420(644) 或 493(755)
             let fmode: i64 = 420;
             if (TU_MODE & 17) != 0 { fmode = 493; }   # 位 0x11 = 用户/组执行位粗判
