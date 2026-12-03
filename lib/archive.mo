@@ -16,6 +16,7 @@ import "io.mo";
 var zeros: [512] byte = 0;   # 数据补齐必须用真零，不能拿头缓冲凑（会污染下一个头）
 var TAR_CHK: i64 = 0;
 var gz_buf: [1048576] byte = 0;
+var GZW_BODY: [1048576] byte = 0;   # tar 打包装载缓冲（全局，避开局部大数组）
 
 # ---- 八进制字段写入（tar 头里数字都是八进制 ASCII）----
 # 写 n 位宽的八进制数，前面补 '0'，最后一位是空格或 NUL
@@ -96,15 +97,16 @@ fn tar_pack(out: i64, files: i64, n: i64) -> i64 {
     let fd: i64 = fopen(out, 577, 420);
     if fd < 0 { return -1; }
     let hdr: [512] byte = 0;
-    let body: [1048576] byte = 0;
+    # 局部大数组在 moc 原生后端会崩（栈），改用全局静态区
+    let body: i64 = &GZW_BODY;
     let i: i64 = 0;
     while i < n {
         let path: i64 = load64(files + i * 8);
-        let sz: i64 = read_file(path, &body, 1048576);
+        let sz: i64 = read_file(path, body, 1048576);
         if sz < 0 { fclose(fd); return -2; }
         tar_hdr(&hdr, path, sz, 420);
         fwrite(fd, &hdr, 512);
-        if sz > 0 { fwrite(fd, &body, sz); }
+        if sz > 0 { fwrite(fd, body, sz); }
         # 数据补齐到 512 的倍数
         let pad: i64 = (512 - (sz & 511)) & 511;
         if pad > 0 { fwrite(fd, &zeros, pad); }
