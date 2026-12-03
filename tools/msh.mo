@@ -135,8 +135,280 @@ fn sh_isatty(fd: i64) -> i64 {
 }
 
 # 执行一行（管道 / 重定向 / 内建 / 外部命令）。返回退出码。
+# ---------------------------------------------------------------- 列表语法
+# 支持 `;`（顺序）、`&&`（前一条成功才继续）、`||`（前一条失败才继续）。
+# 扫描要跳过引号内与反斜杠转义的字符，否则 echo "a;b" 会被切开。
+var SEGP: [16] i64 = 0;
+var SEGK: [16] i64 = 0;
+var SEGN: i64 = 0;
+var SEGAN: i64 = 0;
+var AV8: [8] i64 = 0;
+
+fn sh_segments(line: i64) -> i64 {
+    SEGN = 0;
+    store64(&SEGP, line);
+    store64(&SEGK, 0);
+    SEGN = 1;
+    let i: i64 = 0;
+    let sq: i64 = 0;
+    let dq: i64 = 0;
+    let bs: i64 = 0;
+    while load8(line + i) != 0 {
+        let c: i64 = load8(line + i);
+        if bs == 1 { bs = 0; }
+        else if c == 92 { bs = 1; }
+        else if c == 39 {
+            if dq == 0 { if sq == 1 { sq = 0; } else { sq = 1; } }
+        }
+        else if c == 34 {
+            if sq == 0 { if dq == 1 { dq = 0; } else { dq = 1; } }
+        }
+        else if sq == 0 && dq == 0 {
+            if c == 59 {
+                store8(line + i, 0);
+                if SEGN < 15 {
+                    store64(&SEGP + SEGN * 8, line + i + 1);
+                    store64(&SEGK + SEGN * 8, 1);
+                    SEGN = SEGN + 1;
+                }
+            }
+            else if c == 38 && load8(line + i + 1) == 38 {
+                store8(line + i, 0);
+                if SEGN < 15 {
+                    store64(&SEGP + SEGN * 8, line + i + 2);
+                    store64(&SEGK + SEGN * 8, 2);
+                    SEGN = SEGN + 1;
+                }
+                i = i + 1;
+            }
+            else if c == 124 && load8(line + i + 1) == 124 {
+                store8(line + i, 0);
+                if SEGN < 15 {
+                    store64(&SEGP + SEGN * 8, line + i + 2);
+                    store64(&SEGK + SEGN * 8, 3);
+                    SEGN = SEGN + 1;
+                }
+                i = i + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return SEGN;
+}
+
 fn run_line(line: i64) -> i64 {
-    let n: i64 = sh_split(line, &TOKS);
+    let ns: i64 = sh_segments(line);
+    let k: i64 = 0;
+    while k < ns {
+        SEGAN = 0;
+        if SEGK[k] == 2 { if LAST != 0 { SEGAN = 1; } }
+        if SEGK[k] == 3 { if LAST == 0 { SEGAN = 1; } }
+        if SEGAN == 0 {
+            let t: i64 = trim(SEGP[k]);
+            if load8(t) != 0 { run_simple(t); }
+        }
+        k = k + 1;
+    }
+    return LAST;
+}
+
+# ---------------------------------------------------------------- 首启
+fn exists_f(p: i64) -> i64 {
+    let fd: i64 = syscall(2, p, 0, 0, 0, 0);
+    if fd < 0 { return 0; }
+    syscall(3, fd, 0, 0, 0, 0, 0);
+    return 1;
+}
+
+fn touch_f(p: i64) -> i64 {
+    let fd: i64 = syscall(2, p, 577, 420, 0, 0);
+    if fd >= 0 { syscall(3, fd, 0, 0, 0, 0, 0); }
+    return 0;
+}
+
+# 跑一条 motoko 子命令（fork 出去，不替换 shell 自己）
+fn run_motoko(a1: i64, a2: i64) -> i64 {
+    let pid: i64 = sh_fork();
+    if pid == 0 {
+        store64(&AV8, "/usr/bin/motoko");
+        store64(&AV8 + 8, a1);
+        store64(&AV8 + 16, a2);
+        store64(&AV8 + 24, 0);
+        sh_execve("/usr/bin/motoko", &AV8, sh_envp());
+        sh_exit(127);
+    }
+    if pid > 0 { sh_wait(pid); }
+    return 0;
+}
+
+var TZR: [128] byte = 0;
+var TZB: [160] byte = 0;
+
+fn str_cat2(dst: i64, a: i64, b: i64) -> i64 {
+    let i: i64 = 0;
+    while load8(a + i) != 0 { store8(dst + i, load8(a + i)); i = i + 1; }
+    let j: i64 = 0;
+    while load8(b + j) != 0 { store8(dst + i + j, load8(b + j)); j = j + 1; }
+    store8(dst + i + j, 0);
+    return i + j;
+}
+
+fn read_first_line(path: i64, dst: i64, cap: i64) -> i64 {
+    let fd: i64 = syscall(2, path, 0, 0, 0, 0);
+    if fd < 0 { return 0 - 1; }
+    let n: i64 = syscall(0, fd, dst, cap - 1, 0, 0, 0);
+    syscall(3, fd, 0, 0, 0, 0, 0);
+    if n <= 0 { store8(dst, 0); return 0 - 1; }
+    let i: i64 = 0;
+    let hit: i64 = 0 - 1;
+    while i < n {
+        if load8(dst + i) == 10 { if hit < 0 { hit = i; } }
+        i = i + 1;
+    }
+    if hit >= 0 { store8(dst + hit, 0); } else { store8(dst + n, 0); }
+    return 1;
+}
+
+# 时区值不信任空值、绝对路径与目录穿越
+fn tz_ok(v: i64) -> i64 {
+    if load8(v) == 0 { return 0; }
+    if load8(v) == 47 { return 0; }
+    let i: i64 = 0;
+    while load8(v + i) != 0 {
+        if load8(v + i) == 46 && load8(v + i + 1) == 46 { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 登录环境：等价于 /etc/profile.d 的三件事，但由墨语言自己做，不跑脚本
+fn login_env() -> i64 {
+    sh_setenv("MOTOKO_SHELL=1");
+    sh_setenv("LANG=C.UTF-8");
+    sh_setenv("LC_ALL=C.UTF-8");
+    if read_first_line("/etc/timezone", &TZR, 120) > 0 {
+        if tz_ok(&TZR) == 1 {
+            str_cat2(&TZB, "TZ=", &TZR);
+            sh_setenv(&TZB);
+        }
+    }
+    return 0;
+}
+
+fn run_motoko1(a1: i64) -> i64 {
+    let pid: i64 = sh_fork();
+    if pid == 0 {
+        store64(&AV8, "/usr/bin/motoko");
+        store64(&AV8 + 8, a1);
+        store64(&AV8 + 16, 0);
+        sh_execve("/usr/bin/motoko", &AV8, sh_envp());
+        sh_exit(127);
+    }
+    if pid > 0 { sh_wait(pid); }
+    return 0;
+}
+
+fn login_init() -> i64 {
+    login_env();
+    if exists_f("/data") == 0 { run_motoko1("boot"); return 0; }
+    if exists_f("/data/motoko/security/.initialized") == 0 {
+        run_motoko("data", "init");
+        touch_f("/data/motoko/security/.initialized");
+    }
+    if exists_f("/etc/motoko/linux.conf") == 0 {
+        run_motoko("linux", "init");
+    }
+    run_motoko1("boot");
+    return 0;
+}
+
+fn exec_bash(ac: i64) -> i64 {
+    let n: i64 = ac - 2;
+    if n <= 0 {
+        store64(&AV8, "-bash");
+        store64(&AV8 + 8, "-l");
+        store64(&AV8 + 16, 0);
+    } else {
+        store64(&AV8, "-bash");
+        let i: i64 = 0;
+        while i < n && i < 6 {
+            store64(&AV8 + (i + 1) * 8, argv(2 + i));
+            i = i + 1;
+        }
+        store64(&AV8 + (i + 1) * 8, 0);
+    }
+    syscall(59, "/bin/bash", &AV8, sh_envp(), 0, 0, 0);
+    print("msh: /bin/bash 不可用\n");
+    return 127;
+}
+
+# ---------------------------------------------------------------- 变量展开
+# $? 与 $VAR。msh 自己维护环境表（SH_ENV），不依赖 libc 的 environ。
+var XB: [8192] byte = 0;
+var XS: i64 = 0;
+
+fn put_i64(dst: i64, v: i64) -> i64 {
+    if v == 0 { store8(dst, 48); store8(dst + 1, 0); return 1; }
+    let k: i64 = 0;
+    let x: i64 = v;
+    while x > 0 {
+        store8(&XB + 8000 + k, 48 + (x % 10));
+        x = x / 10;
+        k = k + 1;
+    }
+    let i: i64 = 0;
+    while i < k {
+        store8(dst + i, load8(&XB + 8000 + (k - 1 - i)));
+        i = i + 1;
+    }
+    store8(dst + k, 0);
+    return k;
+}
+
+fn env_get(name: i64, dst: i64) -> i64 {
+    let i: i64 = 0;
+    while SH_ENV[i] != 0 {
+        let e: i64 = SH_ENV[i];
+        let k: i64 = 0;
+        let m: i64 = 1;
+        while load8(name + k) != 0 && m == 1 {
+            if load8(e + k) != load8(name + k) { m = 0; }
+            k = k + 1;
+        }
+        if m == 1 && load8(e + k) == 61 {
+            let j: i64 = 0;
+            while load8(e + k + 1 + j) != 0 {
+                store8(dst + j, load8(e + k + 1 + j));
+                j = j + 1;
+            }
+            store8(dst + j, 0);
+            return j;
+        }
+        i = i + 1;
+    }
+    store8(dst, 0);
+    return 0 - 1;
+}
+
+fn sh_expand(n: i64) -> i64 {
+    XS = 0;
+    let i: i64 = 0;
+    while i < n {
+        let t: i64 = TOKS[i];
+        if load8(t) == 36 {
+            let d: i64 = &XB + XS;
+            if load8(t + 1) == 63 { put_i64(d, LAST); }
+            else { env_get(t + 1, d); }
+            store64(&TOKS + i * 8, d);
+            XS = XS + 96;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn run_simple(line: i64) -> i64 {
+    let n: i64 = sh_expand(sh_split(line, &TOKS));
     if n == 0 { return 0; }
 
     let p: i64 = 0 - 1;
@@ -199,6 +471,11 @@ fn main() -> i64 {
     sh_setenv("HOME=/root");
     sh_setenv("SHELL=msh");
 
+    # msh --bash [args]：显式进 bash 兼容模式（不是系统本体）
+    if argc() > 1 {
+        if streq(argv(1), "--bash") == 1 { return exec_bash(argc()); }
+    }
+
     # msh -c "cmd"：脚本模式，直接把一整行交给同一套解析
     if argc() > 2 {
         if streq(argv(1), "-c") == 1 { return run_line(argv(2)); }
@@ -215,9 +492,10 @@ fn main() -> i64 {
         return LAST;
     }
 
-    print("msh -- Motoko Shell\n");
+    login_init();
+    print("msh -- Motoko Shell（墨语言实现，不是 POSIX sh；POSIX 脚本请用 /bin/sh）\n");
     while 1 {
-        print("mo$ ");
+        print("\x1b[38;5;110m"); print("mo"); print("\x1b[0m$ ");
         if read_line(&LINE, 1024) < 0 {
             print("\n");
             sh_exit(0);
