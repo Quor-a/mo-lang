@@ -34,6 +34,8 @@ let SN_UNLINK: i64 = 87;
 let SN_SETSID: i64 = 112;
 let SN_DUP2: i64 = 33;
 let SN_EXIT: i64 = 60;
+let SN_MKDIR: i64 = 83;
+let SN_WAIT4: i64 = 61;
 
 let O_RDWR: i64 = 2;
 let O_NONBLOCK: i64 = 2048;
@@ -273,6 +275,8 @@ let LOADED: [8] i64 = 0;
 let QUIET: [8] i64 = 0;
 let QUITF: [8] i64 = 0;
 let FG: [8] i64 = 0;
+let BBUF: [2048] byte = 0;
+let RBUF: [1024] byte = 0;
 let SAVEC: [8] i64 = 0;
 let PN: [8] i64 = 0;          # pane 数量 1..4
 let FMT: [8] i64 = 0;         # 分屏方向 1 竖 / 2 横
@@ -1345,7 +1349,8 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
                 pp5 = pp5 + 1;
             }
             let lw5: i64 = wn5 - 1;
-            if wc5 != lw5 { wcopy(lw5, wc5); }
+            let iw5: i64 = wc5;
+            while iw5 < lw5 { wcopy(iw5 + 1, iw5); iw5 = iw5 + 1; }
             store64(&PN + lw5 * 8, 0);
             store64(&WN, wn5 - 1);
             let nw5: i64 = load64(&W);
@@ -1401,6 +1406,18 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
         }
         store8(&WTITLE + ww * 32 + tq, 0);
         store64(&DIRTY, 1);
+    } else if s_starts(&cmd, "RUN ") == 1 {
+        let fp9: i64 = p0 + load64(&FOC + ww * 8);
+        let pm9: i64 = load64(&PM + fp9 * 8);
+        let t9: [1024] byte = 0;
+        strcpy(&t9, &cmd + 4);
+        let ln9: i64 = slen(&t9);
+        if pm9 > 0 && ln9 > 0 {
+            cwrite(pm9, &t9, ln9);
+            let cr9: [2] byte = 0;
+            store8(&cr9, 13);
+            cwrite(pm9, &cr9, 1);
+        }
     } else if s_starts(&cmd, "MOUSE ") == 1 {
         let a1: [16] byte = 0;
         let a2: [16] byte = 0;
@@ -1680,6 +1697,149 @@ fn die_line(fd: i64, prompt: i64) -> i64 {
     return 0;
 }
 
+fn binds_path(name: i64, dst: i64) -> i64 {
+    strcpy(dst, "/tmp/.mux-");
+    strcat(dst, name);
+    strcat(dst, ".binds");
+    return 0;
+}
+
+fn plug_out_path(name: i64, dst: i64) -> i64 {
+    strcpy(dst, "/tmp/.mux/plugins/");
+    strcat(dst, name);
+    return 0;
+}
+
+fn bind_lookup(name: i64, code: i64, dst: i64) -> i64 {
+    let bp: [128] byte = 0;
+    binds_path(name, &bp);
+    let f: i64 = syscall(SN_OPEN, &bp, 0, 0, 0, 0, 0);
+    if f < 0 { return 0; }
+    let n: i64 = rd_full(f, &BBUF, 2000);
+    cclose(f);
+    if n <= 0 { return 0; }
+    store8(&BBUF + n, 0);
+    let s0: i64 = 0;
+    let i0: i64 = 0;
+    let hit: i64 = 0;
+    while i0 <= n {
+        if i0 == n || load8(&BBUF + i0) == 10 {
+            let tb: i64 = 0 - 1;
+            let j: i64 = s0;
+            while j < i0 {
+                if load8(&BBUF + j) == 9 { tb = j; j = i0; } else { j = j + 1; }
+            }
+            if tb > s0 {
+                let kn: [24] byte = 0;
+                let kq: i64 = 0;
+                let k2: i64 = s0;
+                while k2 < tb && kq < 22 {
+                    store8(&kn + kq, load8(&BBUF + k2));
+                    kq = kq + 1;
+                    k2 = k2 + 1;
+                }
+                store8(&kn + kq, 0);
+                if atoi(&kn) == code {
+                    store8(dst, 0);
+                    let cq: i64 = 0;
+                    let c2: i64 = tb + 1;
+                    while c2 < i0 && cq < 1000 {
+                        store8(dst + cq, load8(&BBUF + c2));
+                        cq = cq + 1;
+                        c2 = c2 + 1;
+                    }
+                    store8(dst + cq, 0);
+                    hit = 1;
+                }
+            }
+            s0 = i0 + 1;
+        }
+        i0 = i0 + 1;
+    }
+    return hit;
+}
+
+fn cmd_bind(name: i64, key: i64, cmd: i64) -> i64 {
+    let bp: [128] byte = 0;
+    binds_path(name, &bp);
+    let f: i64 = syscall(SN_OPEN, &bp, 1601, 420, 0, 0, 0);
+    if f < 0 { print("无法写 "); print(&bp); print("\n"); return 1; }
+    let ln: [256] byte = 0;
+    cat_num(&ln, key);
+    strcat(&ln, "\t");
+    strcat(&ln, cmd);
+    strcat(&ln, "\n");
+    wr_full(f, &ln, slen(&ln));
+    cclose(f);
+    let kb: [2] byte = 0;
+    store8(&kb, key);
+    store8(&kb + 1, 0);
+    print("已绑定 Ctrl-b ");
+    print(&kb);
+    print(" → ");
+    print(cmd);
+    print("\n");
+    return 0;
+}
+
+fn cmd_plug(name: i64, src: i64) -> i64 {
+    let d1: [64] byte = 0;
+    strcpy(&d1, "/tmp/.mux");
+    let d2: [64] byte = 0;
+    strcpy(&d2, "/tmp/.mux/plugins");
+    syscall(SN_MKDIR, &d1, 493, 0, 0, 0, 0);
+    syscall(SN_MKDIR, &d2, 493, 0, 0, 0, 0);
+    let out: [128] byte = 0;
+    plug_out_path(name, &out);
+    let moc: [128] byte = 0;
+    strcpy(&moc, "/usr/lib/motoko/bin/motoko-mo");
+    let f: i64 = syscall(SN_OPEN, &moc, 0, 0, 0, 0, 0);
+    if f >= 0 { cclose(f); }
+    if f < 0 {
+        strcpy(&moc, "/usr/local/bin/moc");
+        f = syscall(SN_OPEN, &moc, 0, 0, 0, 0, 0);
+        if f >= 0 { cclose(f); }
+    }
+    if f < 0 {
+        strcpy(&moc, "/home/user/Doubao/chats/38457318216236034/mo-lang/bin/moc");
+        f = syscall(SN_OPEN, &moc, 0, 0, 0, 0, 0);
+        if f >= 0 { cclose(f); }
+    }
+    if f < 0 { print("未找到 moc（可放 /usr/lib/motoko/bin/motoko-mo）\n"); return 1; }
+    let pid: i64 = syscall(SN_FORK, 0, 0, 0, 0, 0, 0);
+    if pid == 0 {
+        let av: [4] i64 = 0;
+        store64(&av, &moc);
+        store64(&av + 8, src);
+        store64(&av + 16, &out);
+        let e0: [32] byte = 0;
+        strcpy(&e0, "PATH=/usr/local/bin:/usr/bin:/bin");
+        let ea: [2] i64 = 0;
+        store64(&ea, &e0);
+        syscall(SN_EXECVE, &moc, &av, &ea, 0, 0, 0);
+        syscall(SN_EXIT, 127, 0, 0, 0, 0, 0);
+    }
+    let st: [8] i64 = 0;
+    syscall(SN_WAIT4, pid, &st, 0, 0, 0, 0);
+    let code: i64 = load64(&st) % 256;
+    if code != 0 {
+        let cb: [16] byte = 0;
+        cat_num(&cb, code);
+        print("插件编译失败（status ");
+        print(&cb);
+        print("）\n");
+        return 1;
+    }
+    print("插件已生成：");
+    print(&out);
+    print("\n用法：mux bind ");
+    print(name);
+    print(" 80 '");
+    print(&out);
+    print("'\n");
+    return 0;
+}
+
 fn handle_ctrl(fd: i64, ch: i64) -> i64 {
     if ch == 100 { return 1; }
     if ch == 37 { isplit(fd, 1); }
@@ -1738,6 +1898,15 @@ fn handle_ctrl(fd: i64, ch: i64) -> i64 {
         strcpy(&b + 1, "FOC\n");
         cwrite(fd, &b, slen(&b));
     }
+    let bt: [1024] byte = 0;
+    if bind_lookup(&SESSNAME, ch, &bt) == 1 {
+        let rq: [1056] byte = 0;
+        store8(&rq, RS);
+        strcpy(&rq + 1, "RUN ");
+        strcat(&rq, &bt);
+        strcat(&rq, "\n");
+        cwrite(fd, &rq, slen(&rq));
+    }
     return 0;
 }
 
@@ -1793,6 +1962,7 @@ fn cmd_attach(name: i64, ro: i64) -> i64 {
         cclose(fd);
         return 1;
     }
+    strcpy(&SESSNAME, name);
     let sv: [64] byte = 0;
     let trm: i64 = term_raw(0, &sv);
     if trm < 0 {
@@ -2036,6 +2206,7 @@ fn cmd_new(name: i64) -> i64 {
     if load64(&COLS) < 2 { store64(&COLS, 80); }
     set_split_size();
     reg_add(name);
+    state_save();
     let pid: i64 = 0;
     if load64(&FG) == 0 { pid = syscall(SN_FORK, 0, 0, 0, 0, 0, 0); }
     if pid > 0 {
@@ -2052,6 +2223,7 @@ fn cmd_new(name: i64) -> i64 {
         cclose(2);
     }
     write_pid_file(name, syscall(SN_GETPID, 0, 0, 0, 0, 0, 0));
+    state_save();
     if load64(&FG) == 1 {
         print("mux: server 前台运行（Ctrl-c 结束）：");
         print(name);
@@ -2075,6 +2247,21 @@ fn lstrace(m: i64) -> i64 {
     return 0;
 }
 
+fn probe_session(name: i64) -> i64 {
+    let sp: [128] byte = 0;
+    mux_path(name, &sp);
+    let fd: i64 = unix_socket();
+    if fd < 0 { return 0; }
+    let r: i64 = un_connect(fd, &sp);
+    cclose(fd);
+    if r == 0 { return 2; }
+    let st: [128] byte = 0;
+    state_path(name, &st);
+    let f2: i64 = syscall(SN_OPEN, &st, 0, 0, 0, 0, 0);
+    if f2 >= 0 { cclose(f2); return 1; }
+    return 0;
+}
+
 fn cmd_ls() -> i64 {
     let rp: [64] byte = 0;
     reg_path(&rp);
@@ -2090,19 +2277,33 @@ fn cmd_ls() -> i64 {
     let i5: i64 = 0;
     while i5 < n4 {
         if load8(&bf + i5) == 10 {
-            print("  ");
+            let nm5: [64] byte = 0;
+            let q5: i64 = 0;
             let j5: i64 = s5;
-            let tabc: i64 = 0;
-            while j5 < i5 {
-                let c5: i64 = load8(&bf + j5);
-                if c5 == 9 { if tabc == 0 { print("  win "); } else { print("  panes "); } tabc = tabc + 1; } else {
-                    let cb: [2] byte = 0;
-                    store8(&cb, c5);
-                    print(&cb);
-                }
+            while j5 < i5 && load8(&bf + j5) != 9 && q5 < 63 {
+                store8(&nm5 + q5, load8(&bf + j5));
+                q5 = q5 + 1;
                 j5 = j5 + 1;
             }
-            print("\n");
+            store8(&nm5 + q5, 0);
+            if q5 > 0 {
+                let st5: i64 = probe_session(&nm5);
+                print("  ");
+                let j6: i64 = s5;
+                let tabc: i64 = 0;
+                while j6 < i5 {
+                    let c5: i64 = load8(&bf + j6);
+                    if c5 == 9 { if tabc == 0 { print("  win "); } else { print("  panes "); } tabc = tabc + 1; } else {
+                        let cb: [2] byte = 0;
+                        store8(&cb, c5);
+                        print(&cb);
+                    }
+                    j6 = j6 + 1;
+                }
+                if st5 == 2 { print("  (running)\n"); }
+                else if st5 == 1 { print("  (detached)\n"); }
+                else { print("  (stale)\n"); reg_del(&nm5); }
+            }
             s5 = i5 + 1;
         }
         i5 = i5 + 1;
@@ -2187,6 +2388,19 @@ fn sayn(n: i64) -> i64 {
 
 fn cmd_capture(name: i64, only: i64) -> i64 {
     strcpy(&SESSNAME, name);
+    let csp: [128] byte = 0;
+    mux_path(name, &csp);
+    let cfd: i64 = unix_socket();
+    if cfd >= 0 {
+        if un_connect(cfd, &csp) == 0 {
+            let cb: [32] byte = 0;
+            store8(&cb, RS);
+            strcpy(&cb + 1, "SAVE\n");
+            cwrite(cfd, &cb, slen(&cb));
+            sleep_ms(350);
+        }
+        cclose(cfd);
+    }
     if state_load() == 0 {
         print("mux: 没有会话 "); print(name); print("\n");
         return 1;
@@ -2219,6 +2433,11 @@ fn headless_start(name: i64) -> i64 {
         cclose(fd);
         if r == 0 { return 0; }
     }
+    let st: [128] byte = 0;
+    state_path(name, &st);
+    let sf: i64 = syscall(SN_OPEN, &st, 0, 0, 0, 0, 0);
+    if sf < 0 { return 0 - 1; }
+    cclose(sf);
     store64(&QUIET, 1);
     cmd_new(name);
     sleep_ms(400);
@@ -2247,6 +2466,14 @@ fn flush_state(name: i64) -> i64 {
 
 fn send_keys(name: i64, text: i64) -> i64 {
     let st0: i64 = headless_start(name);
+    if st0 < 0 {
+        print("mux: 没有会话 ");
+        print(name);
+        print("（先 mux new-session -d -s ");
+        print(name);
+        print(" 或 mux run）\n");
+        return 1;
+    }
     let sp: [128] byte = 0;
     mux_path(name, &sp);
     let fd: i64 = unix_socket();
@@ -2375,6 +2602,14 @@ fn main() -> i64 {
         return cmd_kill(argv(2));
     }
     if streq(argv(1), "run") == 1 { return cmd_run(); }
+    if streq(argv(1), "bind") == 1 {
+        if argc() < 5 { return usage(); }
+        return cmd_bind(argv(2), atoi(argv(3)), argv(4));
+    }
+    if streq(argv(1), "plug") == 1 {
+        if argc() < 4 { return usage(); }
+        return cmd_plug(argv(2), argv(3));
+    }
     if streq(argv(1), "serve") == 1 {
         if argc() < 3 { return usage(); }
         return cmd_serve(argv(2));
