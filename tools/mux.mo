@@ -276,6 +276,7 @@ let QUIET: [8] i64 = 0;
 let QUITF: [8] i64 = 0;
 let FG: [8] i64 = 0;
 let BBUF: [2048] byte = 0;
+let CPYB: [8192] byte = 0;
 let RBUF: [1024] byte = 0;
 let SAVEC: [8] i64 = 0;
 let PN: [8] i64 = 0;          # pane 数量 1..4
@@ -918,7 +919,7 @@ fn render(c: i64) -> i64 {
         }
         vq = vq + 1;
     }
-    fws(" | ^b % \" o z [ ] q d c n p W ,\x1b[0m\x1b[K");
+    fws(" | ^b % \" o z y [ ] q d c n p W ,\x1b[0m\x1b[K");
     let gr: i64 = load64(&GR + gslot(zf) * 8);
     let gc: i64 = load64(&GC + gslot(zf) * 8);
     let cy: i64 = load64(&RR + zf * 8) + gr + 1;
@@ -1405,6 +1406,34 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
             tq = tq + 1;
         }
         store8(&WTITLE + ww * 32 + tq, 0);
+        store64(&DIRTY, 1);
+    } else if streq(&cmd, "COPYF") == 1 {
+        let fp7: i64 = p0 + load64(&FOC + ww * 8);
+        let gr7: i64 = load64(&GROWS + fp7 * 8);
+        let q7: i64 = 0;
+        let r7: i64 = 0;
+        while r7 < gr7 && q7 < 7600 {
+            q7 = copy_row(fp7, r7, &CPYB, q7);
+            r7 = r7 + 1;
+        }
+        while q7 > 0 && load8(&CPYB + q7 - 1) == 10 { q7 = q7 - 1; }
+        store8(&CPYB + q7, 10);
+        q7 = q7 + 1;
+        let cp: [96] byte = 0;
+        strcpy(&cp, "/tmp/mux-");
+        strcat(&cp, &SESSNAME);
+        strcat(&cp, ".copy.txt");
+        let cf: i64 = syscall(SN_OPEN, &cp, 577, 420, 0, 0, 0);
+        if cf >= 0 {
+            wr_full(cf, &CPYB, q7);
+            cclose(cf);
+            let oc: [160] byte = 0;
+            store8(&oc, RS);
+            strcpy(&oc + 1, "OSCF ");
+            strcat(&oc, &cp);
+            strcat(&oc, "\n");
+            cwrite(c, &oc, slen(&oc));
+        }
         store64(&DIRTY, 1);
     } else if s_starts(&cmd, "RUN ") == 1 {
         let fp9: i64 = p0 + load64(&FOC + ww * 8);
@@ -1898,6 +1927,12 @@ fn handle_ctrl(fd: i64, ch: i64) -> i64 {
         strcpy(&b + 1, "FOC\n");
         cwrite(fd, &b, slen(&b));
     }
+    if ch == 121 || ch == 89 {
+        let cy: [32] byte = 0;
+        store8(&cy, RS);
+        strcpy(&cy + 1, "COPYF\n");
+        cwrite(fd, &cy, slen(&cy));
+    }
     let bt: [1024] byte = 0;
     if bind_lookup(&SESSNAME, ch, &bt) == 1 {
         let rq: [1056] byte = 0;
@@ -2026,6 +2061,10 @@ fn cmd_attach(name: i64, ro: i64) -> i64 {
                         store64(&PEND, atoi(&cmd + 6));
                     } else if streq(&cmd, "CLR") == 1 {
                         cwrite(1, "\x1b[2J\x1b[H", 7);
+                    } else if s_starts(&cmd, "OSCF ") == 1 {
+                        print("[已复制] ");
+                        print(&cmd + 5);
+                        print("\n");
                     }
                     i = j + 1;
                 } else {
@@ -2327,14 +2366,38 @@ fn cmd_kill(name: i64) -> i64 {
     return 0;
 }
 
-fn cmd_run() -> i64 {
+fn cmd_run(cmd: i64) -> i64 {
     spawn_pane(0, 0);
+    sleep_ms(250);
     set_nonblock(0);
-    while 1 {
-        let n: i64 = cread(load64(&PM), &GB, 4096);
+    let pfd: i64 = load64(&PM);
+    let ppid: i64 = load64(&PP);
+    if cmd != 0 {
+        cwrite(pfd, cmd, slen(cmd));
+        let nl0: [1] byte = 0;
+        store8(&nl0, 10);
+        cwrite(pfd, &nl0, 1);
+        let ex: [8] byte = 0;
+        strcpy(&ex, "exit\n");
+        cwrite(pfd, &ex, 5);
+    }
+    let alive: i64 = 1;
+    while alive == 1 {
+        let n: i64 = cread(pfd, &GB, 4096);
         if n > 0 { cwrite(1, &GB, n); }
         let k: i64 = cread(0, &GB2, 256);
-        if k > 0 { cwrite(load64(&PM), &GB2, k); }
+        if k > 0 { cwrite(pfd, &GB2, k); }
+        if cmd == 0 && k == 0 { alive = 0; }
+        if cmd != 0 && ppid > 0 {
+            let st: [8] i64 = 0;
+            let r: i64 = syscall(SN_WAIT4, ppid, &st, 1, 0, 0, 0);
+            if r > 0 {
+                sleep_ms(60);
+                let n2: i64 = cread(pfd, &GB, 4096);
+                if n2 > 0 { cwrite(1, &GB, n2); }
+                alive = 0;
+            }
+        }
         sleep_ms(2);
     }
     return 0;
@@ -2384,6 +2447,34 @@ fn sayn(n: i64) -> i64 {
     cat_num(&b, n);
     print(&b);
     return 0;
+}
+
+fn copy_row(p: i64, r: i64, dst: i64, q0: i64) -> i64 {
+    let cols: i64 = load64(&GCOLS + p * 8);
+    let c: i64 = 0;
+    let q: i64 = q0;
+    while c < cols && q < 8000 {
+        let cw: i64 = load8(&GRID + gcell(p, r, c));
+        if cw == 0 {
+            store8(dst + q, 32);
+            q = q + 1;
+            c = c + 1;
+        } else {
+            let b0: i64 = load8(&GRID + gcell(p, r, c) + 1);
+            let b1: i64 = load8(&GRID + gcell(p, r, c) + 2);
+            let b2: i64 = load8(&GRID + gcell(p, r, c) + 3);
+            if b0 < 32 { b0 = 32; b1 = 0; b2 = 0; }
+            store8(dst + q, b0);
+            q = q + 1;
+            if b1 > 0 { store8(dst + q, b1); q = q + 1; }
+            if b2 > 0 { store8(dst + q, b2); q = q + 1; }
+            c = c + cw;
+        }
+    }
+    while q > q0 && load8(dst + q - 1) == 32 { q = q - 1; }
+    store8(dst + q, 10);
+    q = q + 1;
+    return q;
 }
 
 fn cmd_capture(name: i64, only: i64) -> i64 {
@@ -2601,7 +2692,16 @@ fn main() -> i64 {
         if argc() < 3 { return usage(); }
         return cmd_kill(argv(2));
     }
-    if streq(argv(1), "run") == 1 { return cmd_run(); }
+    if streq(argv(1), "run") == 1 {
+        let cm: i64 = 0;
+        let i7: i64 = 2;
+        while i7 < argc() {
+            if streq(argv(i7), "-c") == 1 && i7 + 1 < argc() { i7 = i7 + 1; cm = argv(i7); }
+            else if cm == 0 { cm = argv(i7); }
+            i7 = i7 + 1;
+        }
+        return cmd_run(cm);
+    }
     if streq(argv(1), "bind") == 1 {
         if argc() < 5 { return usage(); }
         return cmd_bind(argv(2), atoi(argv(3)), argv(4));
