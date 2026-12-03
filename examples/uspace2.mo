@@ -276,7 +276,7 @@ fn vchild(par: i64, nm: ptr) -> i64 {
     return 0 - 1;
 }
 
-fn valloc() -> i64 {
+fn m_valloc() -> i64 {
     let i: i64 = 0;
     while i < 64 {
         if FSK[i] == 0 { return i; }
@@ -286,7 +286,7 @@ fn valloc() -> i64 {
 }
 
 fn vcreate(par: i64, nm: ptr, kind: i64) -> i64 {
-    let i: i64 = valloc();
+    let i: i64 = m_valloc();
     if i < 0 { return i; }
     if slen(nm) > 23 { return 0 - 8; }
     if vchild(par, nm) >= 0 { return 0 - 10; }

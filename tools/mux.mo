@@ -203,6 +203,10 @@ fn pty_open(mfd: i64, spath: i64) -> i64 {
     return 0;
 }
 
+let cmd_keep: i64 = 0;
+let EPB: [72] byte = 0;
+let EPN: [8] i64 = 0;
+let FB: [4200] byte = 0;
 let GRID: [1048576] byte = 0;  # 8 屏（4 pane × 主/备）× 40 行 × 100 列 × 5 字节
 let ALT: [16] i64 = 0;         # 每 pane 当前屏：0 主 / 1 备用
 let HIST: [2097152] byte = 0;  # 4 pane × 200 行 × 100 列 × 5 字节 滚动历史
@@ -618,31 +622,65 @@ fn csi(p: i64, src: i64, j: i64, n: i64) -> i64 {
             k = n;
         }
     }
-    if final != 0 { csi_apply(p, final, &ps, pn, priv); }
+    if final == 0 { return 0 - 1; }
+    csi_apply(p, final, &ps, pn, priv);
     return pos;
+}
+
+fn esc_stash(src: i64, i0: i64, n: i64) -> i64 {
+    let q: i64 = 0;
+    let k: i64 = i0;
+    while k < n && q < 64 {
+        store8(&EPB + q, load8(src + k));
+        q = q + 1;
+        k = k + 1;
+    }
+    store64(&EPN, q);
+    return n;
 }
 
 fn handle_esc(p: i64, src: i64, i: i64, n: i64) -> i64 {
     let j: i64 = i + 1;
-    if j >= n { return j; }
+    if j >= n { return esc_stash(src, i, n); }
     let d: i64 = load8(src + j);
-    if d == 91 { return csi(p, src, j + 1, n); }
+    if d == 91 {
+        let r: i64 = csi(p, src, j + 1, n);
+        if r < 0 { return esc_stash(src, i, n); }
+        return r;
+    }
     if d == 55 {
         store64(&GC + gslot(p) * 8, 0);
         store64(&GR + gslot(p) * 8, 0);
         return j + 1;
     }
     if d == 56 { return j + 1; }
-    if d == 40 || d == 41 || d == 35 { return j + 2; }
+    if d == 40 || d == 41 || d == 35 {
+        if j + 1 >= n { return esc_stash(src, i, n); }
+        return j + 2;
+    }
     return j + 1;
 }
 
 fn feed(p: i64, src: i64, n: i64) -> i64 {
+    let k9: i64 = 0;
+    let q9: i64 = load64(&EPN);
+    while k9 < q9 && k9 < 64 {
+        store8(&FB + k9, load8(&EPB + k9));
+        k9 = k9 + 1;
+    }
+    let m9: i64 = 0;
+    while m9 < n && k9 < 4100 {
+        store8(&FB + k9, load8(src + m9));
+        k9 = k9 + 1;
+        m9 = m9 + 1;
+    }
+    store64(&EPN, 0);
+    let nn: i64 = k9;
     let i: i64 = 0;
-    while i < n {
-        let c: i64 = load8(src + i);
+    while i < nn {
+        let c: i64 = load8(&FB + i);
         if c == 27 {
-            i = handle_esc(p, src, i, n);
+            i = handle_esc(p, &FB, i, nn);
         } else if c == 10 {
             gnewline(p);
             i = i + 1;
@@ -663,30 +701,30 @@ fn feed(p: i64, src: i64, n: i64) -> i64 {
             gwrite(p, c);
             i = i + 1;
         } else if c >= 192 && c < 224 {
-            if i + 1 < n {
-                let u1: i64 = load8(src + i + 1);
+            if i + 1 < nn {
+                let u1: i64 = load8(&FB + i + 1);
                 gwrite_w(p, c, u1, 0, 1);
                 i = i + 2;
             } else {
-                i = n;
+                i = esc_stash(&FB, i, nn);
             }
         } else if c >= 224 && c < 240 {
-            if i + 2 < n {
-                let u2: i64 = load8(src + i + 1);
-                let u3: i64 = load8(src + i + 2);
+            if i + 2 < nn {
+                let u2: i64 = load8(&FB + i + 1);
+                let u3: i64 = load8(&FB + i + 2);
                 let uw: i64 = 1;
                 if c >= 227 { uw = 2; }
                 gwrite_w(p, c, u2, u3, uw);
                 i = i + 3;
             } else {
-                i = n;
+                i = esc_stash(&FB, i, nn);
             }
         } else if c >= 240 {
-            if i + 3 < n {
-                gwrite_w(p, c, load8(src + i + 1), load8(src + i + 2), 2);
+            if i + 3 < nn {
+                gwrite_w(p, c, load8(&FB + i + 1), load8(&FB + i + 2), 2);
                 i = i + 4;
             } else {
-                i = n;
+                i = esc_stash(&FB, i, nn);
             }
         } else {
             i = i + 1;
@@ -2360,6 +2398,11 @@ fn cmd_kill(name: i64) -> i64 {
     if pid > 0 { syscall(SN_KILL, pid, 15, 0, 0, 0, 0); }
     syscall(SN_UNLINK, &sp, 0, 0, 0, 0, 0);
     syscall(SN_UNLINK, &pp, 0, 0, 0, 0, 0);
+    if cmd_keep == 0 {
+        let st: [128] byte = 0;
+        state_path(name, &st);
+        syscall(SN_UNLINK, &st, 0, 0, 0, 0, 0);
+    }
     print("已结束会话 ");
     print(name);
     print("\n");
@@ -2405,6 +2448,41 @@ fn cmd_run(cmd: i64) -> i64 {
 
 # ---------- 无头 capture / send（跨进程可用）----------
 let CAPB: [2048] byte = 0;
+
+fn htxt(p: i64, abs: i64, w: i64) -> i64 {
+    let slot: i64 = abs % 200;
+    let cols: i64 = load64(&GCOLS + p * 8);
+    let c: i64 = 0;
+    let q: i64 = 0;
+    while c < w && q < 2000 {
+        let cw: i64 = 1;
+        let b0: i64 = 32;
+        let b1: i64 = 0;
+        let b2: i64 = 0;
+        if c < cols {
+            let off: i64 = p * 131072 + slot * 500 + c * 5;
+            cw = load8(&HIST + off);
+            b0 = load8(&HIST + off + 1);
+            b1 = load8(&HIST + off + 2);
+            b2 = load8(&HIST + off + 3);
+        }
+        if cw == 0 {
+            if b0 == 0 && q < 2000 { store8(&CAPB + q, 32); q = q + 1; }
+            c = c + 1;
+        } else {
+            if b0 < 32 { b0 = 32; b1 = 0; b2 = 0; }
+            store8(&CAPB + q, b0); q = q + 1;
+            if b1 > 0 && q < 2000 { store8(&CAPB + q, b1); q = q + 1; }
+            if b2 > 0 && q < 2000 { store8(&CAPB + q, b2); q = q + 1; }
+            c = c + cw;
+        }
+    }
+    while q > 0 && load8(&CAPB + q - 1) == 32 { q = q - 1; }
+    store8(&CAPB + q, 10);
+    store8(&CAPB + q + 1, 0);
+    print(&CAPB);
+    return 0;
+}
 
 fn gtxt(p: i64, r: i64, w: i64) -> i64 {
     let cols: i64 = load64(&GCOLS + p * 8);
@@ -2477,7 +2555,7 @@ fn copy_row(p: i64, r: i64, dst: i64, q0: i64) -> i64 {
     return q;
 }
 
-fn cmd_capture(name: i64, only: i64) -> i64 {
+fn cmd_capture(name: i64, only: i64, back: i64) -> i64 {
     strcpy(&SESSNAME, name);
     let csp: [128] byte = 0;
     mux_path(name, &csp);
@@ -2503,10 +2581,19 @@ fn cmd_capture(name: i64, only: i64) -> i64 {
     while p < pn {
         if only < 0 || only == p {
             if pn > 1 { print("--- pane "); sayn(p + 1); print(" ---\n"); }
+            let cols0: i64 = load64(&GCOLS + (p0 + p) * 8);
+            let hh: i64 = load64(&HC + (p0 + p) * 8);
+            let nb: i64 = back;
+            if nb > hh { nb = hh; }
+            let ab: i64 = hh - nb;
+            while ab < hh {
+                htxt(p0 + p, ab, cols0);
+                ab = ab + 1;
+            }
             let r: i64 = 0;
             let gr: i64 = load64(&GROWS + (p0 + p) * 8);
             while r < gr {
-                gtxt(p0 + p, r, load64(&GCOLS + (p0 + p) * 8));
+                gtxt(p0 + p, r, cols0);
                 r = r + 1;
             }
         }
@@ -2604,7 +2691,7 @@ fn cmd_sh(name: i64, text: i64) -> i64 {
     store8(&nb + i + 1, 0);
     send_keys(name, &nb);
     sleep_ms(600);
-    return cmd_capture(name, -1);
+    return cmd_capture(name, -1, 0);
 }
 
 fn key_code(s: i64) -> i64 {
@@ -2726,8 +2813,15 @@ fn main() -> i64 {
     }
     if streq(argv(1), "capture") == 1 {
         if argc() < 3 { return usage(); }
-        if argc() > 4 && streq(argv(3), "-p") == 1 { return cmd_capture(argv(2), atoi(argv(4)) - 1); }
-        return cmd_capture(argv(2), 0 - 1);
+        let cback: i64 = 0;
+        let cpan: i64 = 0 - 1;
+        let ci: i64 = 3;
+        while ci < argc() {
+            if streq(argv(ci), "-p") == 1 && ci + 1 < argc() { cback = atoi(argv(ci + 1)); ci = ci + 2; }
+            else if streq(argv(ci), "-P") == 1 && ci + 1 < argc() { cpan = atoi(argv(ci + 1)) - 1; ci = ci + 2; }
+            else { ci = ci + 1; }
+        }
+        return cmd_capture(argv(2), cpan, cback);
     }
     if streq(argv(1), "send") == 1 {
         if argc() < 4 { return usage(); }
@@ -2785,7 +2879,7 @@ fn main() -> i64 {
             if streq(argv(j3), "-t") == 1 { j3 = j3 + 1; strcpy(&nm3, argv(j3)); }
             j3 = j3 + 1;
         }
-        return cmd_capture(&nm3, -1);
+        return cmd_capture(&nm3, -1, 0);
     }
     if streq(argv(1), "list-sessions") == 1 { return cmd_ls(); }
     if streq(argv(1), "has-session") == 1 {
@@ -2804,6 +2898,7 @@ fn main() -> i64 {
         let j5: i64 = 2;
         while j5 < argc() {
             if streq(argv(j5), "-t") == 1 { j5 = j5 + 1; strcpy(&nm5, argv(j5)); }
+            else if streq(argv(j5), "--keep") == 1 { cmd_keep = 1; }
             j5 = j5 + 1;
         }
         return cmd_kill(&nm5);

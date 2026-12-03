@@ -1,0 +1,244 @@
+# motoko —— Motoko LTS 系统入口（发行版本体，墨语言实现）
+#
+# 这是发行版本体从 bash 脚本迁到墨语言的第一块砖：
+#   motoko info      系统身份（名称/版本/架构/存储/内存/已装包）
+#   motoko version   单行版本
+#
+# 数据来源只用两条路：/etc 下的纯文本 + 内核导出的 procfs/sysfs + 系统调用。
+# 不 exec bash、不读 Ubuntu 的东西、不猜。
+import "io.mo";
+import "str.mo";
+import "fs.mo";
+import "dir.mo";
+
+var B: [8192] byte = 0;
+var K: [512] byte = 0;
+var U: [128] byte = 0;
+
+# 在 "KEY=值" 形式的文本里取 KEY 的值到 K（去掉首尾引号与换行）。成功 1
+fn conf_get(path: i64, k: i64) -> i64 {
+    let n: i64 = read_file(path, &B, 8191);
+    if n <= 0 { return 0; }
+    let i: i64 = 0;
+    while i < n {
+        if i == 0 || load8(&B + i - 1) == 10 {
+            let j: i64 = 0;
+            while load8(k + j) != 0 {
+                if load8(&B + i + j) != load8(k + j) { break; }
+                j = j + 1;
+            }
+            if load8(k + j) == 0 && load8(&B + i + j) == 61 {
+                let p: i64 = i + j + 1;
+                if load8(&B + p) == 34 { p = p + 1; }
+                let s: i64 = p;
+                while load8(&B + p) != 10 && load8(&B + p) != 0 { p = p + 1; }
+                let e: i64 = p;
+                if e > s && load8(&B + e - 1) == 34 { e = e - 1; }
+                memcpy(&K, &B + s, e - s);
+                store8(&K + (e - s), 0);
+                return 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn kv(label: i64, v: i64) -> i64 {
+    print("  ");
+    print(label);
+    print(" : ");
+    print(v);
+    print_nl();
+    return 0;
+}
+
+# 按 key 读，读不到就给 fallback
+fn kv_get(label: i64, path: i64, k: i64, fallback: i64) -> i64 {
+    if conf_get(path, k) == 1 { kv(label, &K); } else { kv(label, fallback); }
+    return 0;
+}
+
+fn count_lines(path: i64) -> i64 {
+    let n: i64 = read_file(path, &B, 8191);
+    if n <= 0 { return 0; }
+    let c: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if load8(&B + i) == 10 { c = c + 1; }
+        i = i + 1;
+    }
+    if n > 0 && load8(&B + n - 1) != 10 { c = c + 1; }
+    return c;
+}
+
+# 内存：/proc/meminfo 的 MemTotal / MemAvailable 换成 MB
+fn meminfo_mb(k: i64) -> i64 {
+    let n: i64 = read_file("/proc/meminfo", &B, 8191);
+    if n <= 0 { return -1; }
+    let i: i64 = 0;
+    while i < n {
+        if i == 0 || load8(&B + i - 1) == 10 {
+            let j: i64 = 0;
+            while load8(k + j) != 0 {
+                if load8(&B + i + j) != load8(k + j) { break; }
+                j = j + 1;
+            }
+            if load8(k + j) == 0 {
+                let p: i64 = i + j;
+                while load8(&B + p) == 32 { p = p + 1; }
+                if load8(&B + p) == 58 {
+                    p = p + 1;
+                    while load8(&B + p) == 32 { p = p + 1; }
+                    let v: i64 = 0;
+                    while load8(&B + p) >= 48 && load8(&B + p) <= 57 {
+                        v = v * 10 + (load8(&B + p) - 48);
+                        p = p + 1;
+                    }
+                    return v / 1024;   # kB -> MB
+                }
+            }
+        }
+        while i < n {
+            if load8(&B + i) == 10 { i = i + 1; break; }
+            i = i + 1;
+        }
+    }
+    return -1;
+}
+
+# 读一个文件的第一行到 dst（去换行）。成功 1
+fn proc_line(path: i64, dst: i64, cap: i64) -> i64 {
+    let n: i64 = read_file(path, &B, 8191);
+    if n <= 0 { return 0; }
+    let i: i64 = 0;
+    while i < n && load8(&B + i) != 10 {
+        store8(dst + i, load8(&B + i));
+        i = i + 1;
+    }
+    store8(dst + i, 0);
+    if i == 0 { return 0; }
+    return 1;
+}
+
+# 架构：/proc/version 里找 aarch64 / x86_64 字样。成功 1，结果写 K
+var V: [512] byte = 0;
+fn proc_arch() -> i64 {
+    let n: i64 = read_file("/proc/version", &V, 511);
+    if n <= 0 { return 0; }
+    store8(&V + n, 0);
+    let i: i64 = 0;
+    while i + 7 < n {
+        if load8(&V + i) == 97 { # 'a' -> aarch64
+            if memeq(&V + i, "aarch64", 7) == 1 { copy_k(&V + i, 7); return 1; }
+        }
+        if load8(&V + i) == 120 { # 'x' -> x86_64
+            if memeq(&V + i, "x86_64", 6) == 1 { copy_k(&V + i, 6); return 1; }
+        }
+        if load8(&V + i) == 97 { # 'a' -> amd64 / arm64（proc/version 的真实写法）
+            if memeq(&V + i, "amd64", 5) == 1 { copy_k(&V + i, 5); return 1; }
+            if memeq(&V + i, "arm64", 5) == 1 { copy_k(&V + i, 5); return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn memeq(a: i64, b: i64, n: i64) -> i64 {
+    let i: i64 = 0;
+    while i < n {
+        if load8(a + i) != load8(b + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn copy_k(src: i64, n: i64) -> i64 {
+    let i: i64 = 0;
+    while i < n {
+        store8(&K + i, load8(src + i));
+        i = i + 1;
+    }
+    store8(&K + n, 0);
+    return 0;
+}
+
+fn rd64le(p: i64, off: i64) -> i64 {
+    let v: i64 = 0;
+    let i: i64 = 7;
+    while i >= 0 {
+        v = v * 256 + load8(p + off + i);
+        i = i - 1;
+    }
+    return v;
+}
+
+fn cmd_info() -> i64 {
+    print("Motoko LTS");
+    if conf_get("/etc/motoko/motoko.conf", "MOTOKO_VERSION") == 1 {
+        print(" ");
+        print(&K);
+    }
+    print_nl();
+    kv_get("系统本体", "/etc/motoko/motoko.conf", "MOTOKO_BASE_NAME", "Motoko Bootstrap");
+    if conf_get("/etc/motoko/motoko.conf", "MOTOKO_CODENAME") == 1 {
+        print("  代号     : ");
+        print(&K);
+        print_nl();
+    }
+    kv_get("默认 shell", "/etc/os-release", "MOTOKO_SHELL", "msh");
+    kv_get("包管理器", "/etc/os-release", "MOTOKO_PACKAGE_MANAGER", "motoko pkg");
+
+    # 内核与架构都从 procfs 读：raw uname 的 syscall 号是 x86_64 硬编码，
+    # 交叉到 aarch64 会静默失败（这就是为什么不能靠 uname_field）。
+    if proc_line("/proc/sys/kernel/osrelease", &K, 256) == 1 { kv("内核", &K); }
+    else { kv("内核", "(读不到 /proc/sys/kernel/osrelease)"); }
+    let arch_code: i64 = proc_arch();
+    if arch_code == 1 { kv("架构", &K); } else { kv("架构", "(未知)"); }
+
+    let pk: i64 = count_lines("/usr/lib/motoko/packages.txt");
+    print("  已装原生包 : ");
+    print_i64(pk);
+    print_nl();
+
+    let mb: i64 = meminfo_mb("MemTotal");
+    if mb >= 0 {
+        print("  内存总量 : ");
+        print_i64(mb);
+        print(" MB，可用 ");
+        print_i64(meminfo_mb("MemAvailable"));
+        print(" MB\n");
+    }
+
+    let sb: [120] byte = 0;
+    if syscall(137, "/", &sb, 0, 0, 0, 0) == 0 {
+        let bs: i64 = rd64le(&sb, 8);
+        let blocks: i64 = rd64le(&sb, 16);
+        let bfree: i64 = rd64le(&sb, 24);
+        print("  存储     : 已用 ");
+        print_i64((blocks - bfree) * bs / 1048576);
+        print(" MB / 共 ");
+        print_i64(blocks * bs / 1048576);
+        print(" MB\n");
+    }
+    return 0;
+}
+
+fn cmd_version() -> i64 {
+    print("Motoko LTS ");
+    if conf_get("/etc/motoko/motoko.conf", "MOTOKO_VERSION") == 1 { print(&K); }
+    if proc_arch() == 1 { print(" ("); print(&K); print(")\n"); }
+    return 0;
+}
+
+fn usage() -> i64 {
+    print("用法：motoko <info|version>\n");
+    return 0;
+}
+
+fn main() -> i64 {
+    if argc() < 2 { return usage(); }
+    if strcmp(argv(1), "info") == 0 { return cmd_info(); }
+    if strcmp(argv(1), "version") == 0 { return cmd_version(); }
+    return usage();
+}
