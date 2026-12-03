@@ -218,6 +218,9 @@ fn gzip_file(src: i64, dst: i64) -> i64 {
 # ---------- v1.241 fixed-Huffman inflate ----------
 var GZ_DAT: [1048576] byte = 0;
 var GZ_OUT: [4194304] byte = 0;
+var GZ_STK: [1024] byte = 0;
+var GZ_HLIT: i64 = 288;
+var GZ_HDIST: i64 = 30;   # 码长暂存（绝不能复用 GZ_OUT，否则覆盖已解压数据）
 var GZ_POS: i64 = 0;
 var GZ_BIT: i64 = 0;
 var GZ_OLEN: i64 = 0;
@@ -428,6 +431,7 @@ fn gz_read_codes() -> i64 {
     let hlit: i64 = gz_bits(5) + 257;
     let hdist: i64 = gz_bits(5) + 1;
     let hclen: i64 = gz_bits(4) + 4;
+    GZ_HLIT = hlit; GZ_HDIST = hdist;
     let i: i64 = 0;
     while i < 19 { GZ_CLLEN[i] = 0; i = i + 1; }
     i = 0;
@@ -445,16 +449,16 @@ fn gz_read_codes() -> i64 {
         GZ_SYM2 = gz_canon(&GZ_CLLEN, 19);
         if GZ_SYM2 < 0 { return 0 - 1; }
         if GZ_SYM2 < 16 {
-            store8(&GZ_OUT + idx, GZ_SYM2);
+            store8(&GZ_STK + idx, GZ_SYM2);
             idx = idx + 1;
         } else {
             if GZ_SYM2 == 16 {
                 if idx == 0 { return 0 - 1; }
-                GZ_L = load8(&GZ_OUT + idx - 1);
+                GZ_L = load8(&GZ_STK + idx - 1);
                 GZ_I2 = 3 + gz_bits(2);
                 GZ_TB2 = 0;
                 while GZ_TB2 < GZ_I2 {
-                    store8(&GZ_OUT + idx, GZ_L);
+                    store8(&GZ_STK + idx, GZ_L);
                     idx = idx + 1;
                     GZ_TB2 = GZ_TB2 + 1;
                 }
@@ -463,7 +467,7 @@ fn gz_read_codes() -> i64 {
                     GZ_I2 = 3 + gz_bits(3);
                     GZ_TB2 = 0;
                     while GZ_TB2 < GZ_I2 {
-                        store8(&GZ_OUT + idx, 0);
+                        store8(&GZ_STK + idx, 0);
                         idx = idx + 1;
                         GZ_TB2 = GZ_TB2 + 1;
                     }
@@ -471,7 +475,7 @@ fn gz_read_codes() -> i64 {
                     GZ_I2 = 11 + gz_bits(7);
                     GZ_TB2 = 0;
                     while GZ_TB2 < GZ_I2 {
-                        store8(&GZ_OUT + idx, 0);
+                        store8(&GZ_STK + idx, 0);
                         idx = idx + 1;
                         GZ_TB2 = GZ_TB2 + 1;
                     }
@@ -479,11 +483,11 @@ fn gz_read_codes() -> i64 {
             }
         }
     }
-    # 拆:LLEN = GZ_OUT[0..hlit), DLEN = GZ_OUT[hlit..hlit+hdist)
+    # 拆:LLEN = GZ_STK[0..hlit), DLEN = GZ_STK[hlit..hlit+hdist)
     i = 0;
-    while i < hlit { GZ_LLEN[i] = load8(&GZ_OUT + i); i = i + 1; }
+    while i < hlit { GZ_LLEN[i] = load8(&GZ_STK + i); i = i + 1; }
     i = 0;
-    while i < hdist { GZ_DLEN[i] = load8(&GZ_OUT + hlit + i); i = i + 1; }
+    while i < hdist { GZ_DLEN[i] = load8(&GZ_STK + hlit + i); i = i + 1; }
     return 0;
 }
 
@@ -795,8 +799,9 @@ fn gunzip_file(src: i64, dst: i64) -> i64 {
                 GZ_FJ = 0;
                 while GZ_FJ < 30 { GZ_DLEN[GZ_FJ] = 5; GZ_FJ = GZ_FJ + 1; }
             }
-            GZ_SYM = gz_canon(&GZ_LLEN, 288);
+            GZ_SYM = gz_canon(&GZ_LLEN, GZ_HLIT);
             while GZ_SYM >= 0 {
+                if GZ_POS >= GZ_N { GZ_SYM = 0 - 1; break; }
                 if GZ_SYM < 256 {
                     GZ_OUT[GZ_OLEN] = GZ_SYM;
                     GZ_OLEN = GZ_OLEN + 1;
@@ -806,7 +811,7 @@ fn gunzip_file(src: i64, dst: i64) -> i64 {
                     if GZ_LI > 28 { fclose(GZ_OUTFD); return -5; }
                     GZ_LN2 = GZ_LBASE[GZ_LI] + gz_bits(GZ_LEXTRA[GZ_LI]);
                     if GZ_SYM == 285 { GZ_LN2 = 258; }
-                    GZ_DC = gz_canon(&GZ_DLEN, 30);
+                    GZ_DC = gz_canon(&GZ_DLEN, GZ_HDIST);
                     if GZ_DC < 0 { fclose(GZ_OUTFD); return -6; }
                     GZ_DIST = GZ_DBASE[GZ_DC] + gz_bits(GZ_DEXTRA[GZ_DC]);
                     GZ_I3 = 0;
@@ -816,7 +821,7 @@ fn gunzip_file(src: i64, dst: i64) -> i64 {
                         GZ_I3 = GZ_I3 + 1;
                     }
                 }
-                GZ_SYM = gz_canon(&GZ_LLEN, 288);
+                GZ_SYM = gz_canon(&GZ_LLEN, GZ_HLIT);
                 if GZ_SYM == 0 - 1 { break; }
             }
             if GZ_SYM == 0 - 1 { fclose(GZ_OUTFD); return -7; }
