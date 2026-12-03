@@ -14,56 +14,56 @@ import "fs.mo";
 import "str.mo";
 import "dir.mo";
 
-var SN_READ: i64 = 0;
-var SN_WRITE: i64 = 1;
-var SN_OPEN: i64 = 2;
-var SN_CLOSE: i64 = 3;
-var SN_IOCTL: i64 = 16;
-var SN_NANOSLEEP: i64 = 35;
-var SN_GETPID: i64 = 39;
-var SN_SOCKET: i64 = 41;
-var SN_CONNECT: i64 = 42;
-var SN_ACCEPT: i64 = 43;
-var SN_BIND: i64 = 49;
-var SN_LISTEN: i64 = 50;
-var SN_FORK: i64 = 57;
-var SN_EXECVE: i64 = 59;
-var SN_KILL: i64 = 62;
-var SN_FCNTL: i64 = 72;
-var SN_UNLINK: i64 = 87;
-var SN_SETSID: i64 = 112;
-var SN_DUP2: i64 = 33;
-var SN_EXIT: i64 = 60;
+let SN_READ: i64 = 0;
+let SN_WRITE: i64 = 1;
+let SN_OPEN: i64 = 2;
+let SN_CLOSE: i64 = 3;
+let SN_IOCTL: i64 = 16;
+let SN_NANOSLEEP: i64 = 35;
+let SN_GETPID: i64 = 39;
+let SN_SOCKET: i64 = 41;
+let SN_CONNECT: i64 = 42;
+let SN_ACCEPT: i64 = 43;
+let SN_BIND: i64 = 49;
+let SN_LISTEN: i64 = 50;
+let SN_FORK: i64 = 57;
+let SN_EXECVE: i64 = 59;
+let SN_KILL: i64 = 62;
+let SN_FCNTL: i64 = 72;
+let SN_UNLINK: i64 = 87;
+let SN_SETSID: i64 = 112;
+let SN_DUP2: i64 = 33;
+let SN_EXIT: i64 = 60;
 
-var O_RDWR: i64 = 2;
-var O_NONBLOCK: i64 = 2048;
-var F_SETFL: i64 = 4;
+let O_RDWR: i64 = 2;
+let O_NONBLOCK: i64 = 2048;
+let F_SETFL: i64 = 4;
 
-var TCGETS: i64 = 21505;
-var TCSETS: i64 = 21506;
-var TIOCSPTLCK: i64 = 1074025521;
-var TIOCGPTN: i64 = 2147767344;
-var TIOCSCTTY: i64 = 21518;
-var TIOCGWINSZ: i64 = 21523;
-var TIOCSWINSZ: i64 = 21524;
+let TCGETS: i64 = 21505;
+let TCSETS: i64 = 21506;
+let TIOCSPTLCK: i64 = 1074025521;
+let TIOCGPTN: i64 = 2147767344;
+let TIOCSCTTY: i64 = 21518;
+let TIOCGWINSZ: i64 = 21523;
+let TIOCSWINSZ: i64 = 21524;
 
-var AF_UNIX: i64 = 1;
-var SOCK_STREAM: i64 = 1;
-var RS: i64 = 30;
+let AF_UNIX: i64 = 1;
+let SOCK_STREAM: i64 = 1;
+let RS: i64 = 30;
 
-var GB: [8192] byte = 0;
-var GB2: [512] byte = 0;
+let GB: [8192] byte = 0;
+let GB2: [512] byte = 0;
 
-var PM: [16] i64 = 0;
-var PP: [16] i64 = 0;
-var PL: [16] i64 = 0;
-var PBS: [131072] byte = 0;
-var PCN: [8] i64 = 0;
-var PAC: [8] i64 = 0;
-var SESSNAME: [64] byte = 0;
+let PM: [16] i64 = 0;
+let PP: [16] i64 = 0;
+let PL: [16] i64 = 0;
+let PBS: [131072] byte = 0;
+let PCN: [8] i64 = 0;
+let PAC: [8] i64 = 0;
+let SESSNAME: [64] byte = 0;
 
-var MASTER: [8] i64 = 0;
-var PANEPID: [8] i64 = 0;
+let MASTER: [8] i64 = 0;
+let PANEPID: [8] i64 = 0;
 
 fn slen(s: i64) -> i64 {
     let i: i64 = 0;
@@ -233,140 +233,382 @@ fn spawn_pane(slot: i64) -> i64 {
     return 0;
 }
 
-fn buf_append(slot: i64, src: i64, n: i64) -> i64 {
-    let l: i64 = load64(&PL + slot * 8);
-    if l + n > 8192 {
-        l = 4096;
-        let i: i64 = 0;
-        while i < l { store8(&PBS + slot * 8192 + i, load8(&PBS + slot * 8192 + 4096 + i)); i = i + 1; }
+# ================= 屏幕模型 v4：行渲染 + 同屏分屏 =================
+# 每个 pane 一条 128 行的行缓冲（每行 512 字节定长）
+let LBUF: [1048576] byte = 0;
+let NL: [8] i64 = 0;      # 已提交行数
+let CUR: [8] i64 = 0;     # 当前行写入长度
+let SPLIT: [8] i64 = 0;   # 0 单 pane / 1 竖分 / 2 横分
+let FOC: [8] i64 = 0;
+let ROWS: [8] i64 = 0;
+let COLS: [8] i64 = 0;
+let DIRTY: [8] i64 = 0;
+let FR: [16384] byte = 0;
+let FRL: [8] i64 = 0;
+let IB: [512] byte = 0;
+let IBN: [8] i64 = 0;
+
+fn lbase(p: i64) -> i64 { return p * 65536; }
+fn lrow(p: i64, r: i64) -> i64 { return lbase(p) + r * 512; }
+
+fn row_clear(p: i64, r: i64) -> i64 {
+    let b: i64 = lrow(p, r);
+    let j: i64 = 0;
+    while j < 512 {
+        store8(&LBUF + b + j, 0);
+        j = j + 1;
     }
-    let i: i64 = 0;
-    while i < n { store8(&PBS + slot * 8192 + l + i, load8(src + i)); i = i + 1; }
-    store64(&PL + slot * 8, l + n);
     return 0;
 }
 
-fn emit_status(fd: i64) -> i64 {
-    let b: [160] byte = 0;
+fn scroll(p: i64) -> i64 {
+    let r: i64 = 0;
+    while r < 99 {
+        let a: i64 = lrow(p, r);
+        let b: i64 = lrow(p, r + 1);
+        let j: i64 = 0;
+        while j < 512 {
+            store8(&LBUF + a + j, load8(&LBUF + b + j));
+            j = j + 1;
+        }
+        r = r + 1;
+    }
+    row_clear(p, 99);
+    return 0;
+}
+
+fn mo_putc(p: i64, ch: i64) -> i64 {
+    let ln: i64 = load64(&NL + p * 8);
+    if ln > 99 {
+        scroll(p);
+        ln = 99;
+        store64(&NL + p * 8, ln);
+    }
+    let cu: i64 = load64(&CUR + p * 8);
+    if cu < 508 {
+        store8(&LBUF + lrow(p, ln) + cu, ch);
+        store64(&CUR + p * 8, cu + 1);
+    }
+    return 0;
+}
+
+fn push_line(p: i64) -> i64 {
+    let ln: i64 = load64(&NL + p * 8);
+    let nn: i64 = ln + 1;
+    if nn > 99 {
+        scroll(p);
+        nn = 99;
+    }
+    store64(&NL + p * 8, nn);
+    row_clear(p, nn);
+    store64(&CUR + p * 8, 0);
+    return 0;
+}
+
+fn skip_esc(src: i64, i: i64, n: i64) -> i64 {
+    let j: i64 = i + 1;
+    if j >= n { return j; }
+    let d: i64 = load8(src + j);
+    if d != 91 { return j + 1; }
+    j = j + 1;
+    let done: i64 = 0;
+    while j < n {
+        if done == 0 {
+            let e: i64 = load8(src + j);
+            j = j + 1;
+            if e >= 64 {
+                if e <= 126 { done = 1; }
+            }
+        } else {
+            j = n;
+        }
+    }
+    return j;
+}
+
+fn feed(p: i64, src: i64, n: i64) -> i64 {
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = load8(src + i);
+        if c == 27 {
+            i = skip_esc(src, i, n);
+        } else if c == 10 {
+            push_line(p);
+            i = i + 1;
+        } else if c == 13 {
+            store64(&CUR + p * 8, 0);
+            i = i + 1;
+        } else if c == 8 {
+            let cu: i64 = load64(&CUR + p * 8);
+            if cu > 0 { store64(&CUR + p * 8, cu - 1); }
+            i = i + 1;
+        } else if c == 9 {
+            let cu2: i64 = load64(&CUR + p * 8);
+            let sp: i64 = 8 - (cu2 % 8);
+            let t: i64 = 0;
+            while t < sp { mo_putc(p, 32); t = t + 1; }
+            i = i + 1;
+        } else {
+            mo_putc(p, c);
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+# ---------- 帧组装 ----------
+fn fw(src: i64, n: i64) -> i64 {
+    let l: i64 = load64(&FRL);
+    if l + n < 16300 {
+        let i: i64 = 0;
+        while i < n {
+            store8(&FR + l + i, load8(src + i));
+            i = i + 1;
+        }
+        store64(&FRL, l + n);
+    }
+    return 0;
+}
+
+fn fws(s: i64) -> i64 { return fw(s, slen(s)); }
+
+fn fwn(n: i64) -> i64 {
+    let t: [24] byte = 0;
+    utoa(n, &t, 10);
+    return fws(&t);
+}
+
+fn rowlen(p: i64, r: i64) -> i64 {
+    let b: i64 = lrow(p, r);
+    let res: i64 = 512;
+    let j: i64 = 0;
+    while j < 512 {
+        if load8(&LBUF + b + j) == 0 {
+            if res == 512 { res = j; }
+        }
+        j = j + 1;
+    }
+    return res;
+}
+
+fn fwrow(p: i64, r: i64, w: i64) -> i64 {
+    let l: i64 = rowlen(p, r);
+    let n: i64 = l;
+    if n > w { n = w; }
+    if n > 0 { fw(&LBUF + lrow(p, r), n); }
+    return 0;
+}
+
+fn render(c: i64) -> i64 {
+    store64(&FRL, 0);
+    let rows: i64 = load64(&ROWS);
+    let cols: i64 = load64(&COLS);
+    if rows < 6 { rows = 24; }
+    if cols < 20 { cols = 80; }
+    let sp: i64 = load64(&SPLIT);
+    let fr: i64 = 0;
+    while fr < rows - 1 {
+        fws("\x1b["); fwn(fr + 1); fws(";1H\x1b[0m");
+        if sp == 0 {
+            let n0: i64 = load64(&NL) + 1;
+            let st: i64 = n0 - (rows - 1) + fr;
+            if st >= 0 { fwrow(0, st, cols); }
+        } else if sp == 1 {
+            let w1: i64 = cols / 2 - 1;
+            let w2: i64 = cols - 1 - w1;
+            let n0: i64 = load64(&NL) + 1;
+            let st: i64 = n0 - (rows - 1) + fr;
+            if st >= 0 { fwrow(0, st, w1); }
+            fws("|");
+            let n1: i64 = load64(&NL + 8) + 1;
+            if st >= 0 { fwrow(1, st, w2); }
+        } else {
+            let l1: i64 = (rows - 1) / 2;
+            let l2: i64 = rows - 1 - l1;
+            if fr < l1 {
+                let n0: i64 = load64(&NL) + 1;
+                let st: i64 = n0 - l1 + fr;
+                if st >= 0 { fwrow(0, st, cols); }
+            } else if fr == l1 {
+                fws("--------");
+            } else {
+                let n1: i64 = load64(&NL + 8) + 1;
+                let st: i64 = n1 - l2 + (fr - l1 - 1);
+                if st >= 0 { fwrow(1, st, cols); }
+            }
+        }
+        fws("\x1b[K");
+        fr = fr + 1;
+    }
+    fws("\x1b["); fwn(rows); fws(";1H\x1b[7m mux "); fws(&SESSNAME);
+    if sp == 0 {
+        fws(" | split off");
+    } else if sp == 1 {
+        fws(" | split v");
+    } else {
+        fws(" | split h");
+    }
+    fws(" | focus "); fwn(load64(&FOC) + 1);
+    fws(" | ^b % \" o d \x1b[0m\x1b[K");
+    let b: [40] byte = 0;
     store8(&b, RS);
-    strcpy(&b + 1, "WIN ");
-    cat_num(&b, load64(&PAC));
-    strcat(&b, " ");
-    cat_num(&b, load64(&PCN));
-    strcat(&b, " ");
-    strcat(&b, &SESSNAME);
+    strcpy(&b + 1, "FRAME ");
+    cat_num(&b, load64(&FRL));
     strcat(&b, "\n");
-    cwrite(fd, &b, slen(&b));
+    cwrite(c, &b, slen(&b));
+    if load64(&FRL) > 0 { cwrite(c, &FR, load64(&FRL)); }
     return 0;
 }
 
-fn emit_clr(fd: i64) -> i64 {
-    let b: [32] byte = 0;
-    store8(&b, RS);
-    strcpy(&b + 1, "CLR\n");
-    cwrite(fd, &b, slen(&b));
+fn set_split_size() -> i64 {
+    let rows: i64 = load64(&ROWS);
+    let cols: i64 = load64(&COLS);
+    let sp: i64 = load64(&SPLIT);
+    if sp == 0 {
+        let ws0: [4] i64 = 0;
+        store8(&ws0, rows); store8(&ws0 + 2, cols);
+        syscall(SN_IOCTL, load64(&PM), TIOCSWINSZ, &ws0, 0, 0, 0);
+    } else if sp == 1 {
+        let w1: i64 = cols / 2 - 1;
+        let w2: i64 = cols - 1 - w1;
+        let ws1: [4] i64 = 0;
+        store8(&ws1, rows - 1); store8(&ws1 + 2, w1);
+        syscall(SN_IOCTL, load64(&PM), TIOCSWINSZ, &ws1, 0, 0, 0);
+        if load64(&PM + 8) > 0 {
+            let wsb: [4] i64 = 0;
+            store8(&wsb, rows - 1); store8(&wsb + 2, w2);
+            syscall(SN_IOCTL, load64(&PM + 8), TIOCSWINSZ, &wsb, 0, 0, 0);
+        }
+    } else {
+        let l1: i64 = (rows - 1) / 2;
+        let l2: i64 = rows - 1 - l1;
+        let ws2: [4] i64 = 0;
+        store8(&ws2, l1); store8(&ws2 + 2, cols);
+        syscall(SN_IOCTL, load64(&PM), TIOCSWINSZ, &ws2, 0, 0, 0);
+        if load64(&PM + 8) > 0 {
+            let wsc: [4] i64 = 0;
+            store8(&wsc, l2); store8(&wsc + 2, cols);
+            syscall(SN_IOCTL, load64(&PM + 8), TIOCSWINSZ, &wsc, 0, 0, 0);
+        }
+    }
     return 0;
 }
 
-fn replay_pane(fd: i64, slot: i64) -> i64 {
-    let l: i64 = load64(&PL + slot * 8);
-    if l > 0 { cwrite(fd, &PBS + slot * 8192, l); }
-    return 0;
-}
-
-# 把窗口尺寸同步给所有 pane（vim/top 依赖它）
-fn set_all_size(rows: i64, cols: i64) -> i64 {
-    let ws: [4] i64 = 0;
-    store8(&ws, rows); store8(&ws + 1, 0);
-    store8(&ws + 2, cols); store8(&ws + 3, 0);
-    let i: i64 = 0;
-    while i < load64(&PCN) {
-        syscall(SN_IOCTL, load64(&PM + i * 8), TIOCSWINSZ, &ws, 0, 0, 0);
+fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
+    let cmd: [128] byte = 0;
+    let q: i64 = 0;
+    let i: i64 = s;
+    while i < e {
+        let ch: i64 = load8(&IB + i);
+        if ch != RS {
+            store8(&cmd + q, ch);
+            q = q + 1;
+        }
         i = i + 1;
     }
+    store8(&cmd + q, 0);
+    if s_starts(&cmd, "K ") == 1 {
+        let v: i64 = atoi(&cmd + 2);
+        let t: [1] byte = 0;
+        store8(&t, v);
+        cwrite(load64(&PM + load64(&FOC) * 8), &t, 1);
+    } else if s_starts(&cmd, "SPLIT ") == 1 {
+        let v: i64 = atoi(&cmd + 6);
+        if load64(&PM + 8) <= 0 { spawn_pane(1); }
+        store64(&SPLIT, v);
+        store64(&FOC, 1);
+        set_split_size();
+        store64(&DIRTY, 1);
+    } else if streq(&cmd, "FOC") == 1 {
+        if load64(&SPLIT) > 0 {
+            if load64(&FOC) == 0 { store64(&FOC, 1); } else { store64(&FOC, 0); }
+        }
+        store64(&DIRTY, 1);
+    } else if s_starts(&cmd, "RES ") == 1 {
+        let fr: [16] byte = 0;
+        let fc: [16] byte = 0;
+        tok(&cmd + 4, 0, &fr);
+        tok(&cmd + 4, 1, &fc);
+        store64(&ROWS, atoi(&fr));
+        store64(&COLS, atoi(&fc));
+        set_split_size();
+        store64(&DIRTY, 1);
+    }
     return 0;
 }
 
-# 回看：把缓冲按 2KB 切片发出去
-fn send_chunk(fd: i64, slot: i64, k: i64) -> i64 {
-    let l: i64 = load64(&PL + slot * 8);
-    let start: i64 = l - (k + 1) * 2048;
-    if start < 0 { start = 0; }
-    let n: i64 = l - start;
-    if n > 2048 { n = 2048; }
-    let b: [48] byte = 0;
-    store8(&b, RS);
-    strcpy(&b + 1, "CHUNK ");
-    cat_num(&b, start);
-    strcat(&b, " ");
-    cat_num(&b, n);
-    strcat(&b, "\n");
-    cwrite(fd, &b, slen(&b));
-    if n > 0 { cwrite(fd, &PBS + slot * 8192 + start, n); }
+fn handle_input(c: i64) -> i64 {
+    let p: i64 = 0;
+    let start: i64 = 0;
+    let total: i64 = load64(&IBN);
+    while p < total {
+        if load8(&IB + p) == 10 {
+            process_cmd(c, start, p);
+            start = p + 1;
+        }
+        p = p + 1;
+    }
+    let left: i64 = total - start;
+    let j: i64 = 0;
+    while j < left {
+        store8(&IB + j, load8(&IB + start + j));
+        j = j + 1;
+    }
+    store64(&IBN, left);
+    return 0;
+}
+
+fn dbg_num(n: i64) -> i64 {
+    let t: [24] byte = 0;
+    utoa(n, &t, 10);
+    return dbg(&t);
+}
+
+fn dbg(s: i64) -> i64 {
+    let fd: i64 = syscall(SN_OPEN, "/tmp/mux.log", 1089, 420, 0, 0, 0);
+    if fd < 0 { return 0; }
+    cwrite(fd, s, slen(s));
+    cclose(fd);
     return 0;
 }
 
 fn serve(c: i64) -> i64 {
-    emit_clr(c);
-    replay_pane(c, load64(&PAC));
-    emit_status(c);
+    set_nonblock(c);
+    store64(&ROWS, 24);
+    store64(&COLS, 80);
+    store64(&SPLIT, 0);
+    store64(&FOC, 0);
+    store64(&IBN, 0);
+    set_split_size();
+    render(c);
     while 1 {
         let i: i64 = 0;
-        while i < load64(&PCN) {
-            let m: i64 = load64(&PM + i * 8);
-            let n: i64 = cread(m, &GB, 4096);
-            if n > 0 {
-                buf_append(i, &GB, n);
-                if i == load64(&PAC) { cwrite(c, &GB, n); }
+        while i < 2 {
+            if load64(&PM + i * 8) > 0 {
+                let n: i64 = cread(load64(&PM + i * 8), &GB, 4096);
+                if n > 0 {
+                    feed(i, &GB, n);
+                    store64(&DIRTY, 1);
+                }
             }
             i = i + 1;
         }
-        let k: i64 = cread(c, &GB2, 512);
+        let k: i64 = cread(c, &GB2, 256);
         if k == 0 { return 0; }
         if k > 0 {
-            if load8(&GB2) == RS {
-                let cmd: [64] byte = 0;
-                let j: i64 = 1;
-                let q: i64 = 0;
-                while j < k && load8(&GB2 + j) != 10 { store8(&cmd + q, load8(&GB2 + j)); j = j + 1; q = q + 1; }
-                store8(&cmd + q, 0);
-                if s_starts(&cmd, "SW ") == 1 {
-                    let v: i64 = atoi(&cmd + 3);
-                    if v >= 0 && v < load64(&PCN) {
-                        store64(&PAC, v);
-                        emit_clr(c);
-                        replay_pane(c, v);
-                    }
-                } else if streq(&cmd, "NEW") == 1 {
-                    if load64(&PCN) < 16 {
-                        spawn_pane(load64(&PCN));
-                        store64(&PAC, load64(&PCN));
-                        store64(&PCN, load64(&PCN) + 1);
-                        emit_clr(c);
-                    }
-                } else if s_starts(&cmd, "RES ") == 1 {
-                    let fr: [16] byte = 0;
-                    let fc: [16] byte = 0;
-                    tok(&cmd + 4, 0, &fr);
-                    tok(&cmd + 4, 1, &fc);
-                    set_all_size(atoi(&fr), atoi(&fc));
-                } else if s_starts(&cmd, "PAGE ") == 1 {
-                    send_chunk(c, load64(&PAC), atoi(&cmd + 5));
-                } else if streq(&cmd, "CLOSE") == 1 {
-                    let a: i64 = load64(&PAC);
-                    if load64(&PCN) > 1 {
-                        syscall(SN_KILL, load64(&PP + a * 8), 15, 0, 0, 0, 0);
-                        store64(&PCN, load64(&PCN) - 1);
-                        store64(&PAC, 0);
-                        emit_clr(c);
-                    }
-                }
-                emit_status(c);
-            } else {
-                cwrite(load64(&PM + load64(&PAC) * 8), &GB2, k);
+            let q2: i64 = 0;
+            while q2 < k {
+                store8(&IB + load64(&IBN), load8(&GB2 + q2));
+                store64(&IBN, load64(&IBN) + 1);
+                q2 = q2 + 1;
             }
+            handle_input(c);
         }
-        sleep_ms(2);
+        if load64(&DIRTY) == 1 {
+            render(c);
+            store64(&DIRTY, 0);
+        }
+        sleep_ms(8);
     }
     return 0;
 }
@@ -381,6 +623,7 @@ fn session_loop(lfd: i64) -> i64 {
     return 0;
 }
 
+# ---------- 客户端 ----------
 fn term_raw(fd: i64, save: i64) -> i64 {
     let t: [64] byte = 0;
     let r: i64 = syscall(SN_IOCTL, fd, TCGETS, &t, 0, 0, 0);
@@ -398,56 +641,43 @@ fn term_restore(fd: i64, save: i64) -> i64 {
     return syscall(SN_IOCTL, fd, TCSETS, save, 0, 0, 0);
 }
 
-var WIN_ACT: [8] i64 = 0;
-var WIN_CNT: [8] i64 = 0;
-var WIN_NAME: [64] byte = 0;
-var PEND: [8] i64 = 0;      # 紧跟在 CHUNK 控制行后的二进制字节数
-var PGNO: [8] i64 = 0;      # 回看页号
+let PEND: [8] i64 = 0;
 
-fn draw_status() -> i64 {
-    let ws: [8] i64 = 0;
-    syscall(SN_IOCTL, 1, TIOCGWINSZ, &ws, 0, 0, 0);
-    let rows: i64 = load8(&ws) + (load8(&ws + 1) << 8);
-    if rows == 0 { rows = 24; }
-    let b: [256] byte = 0;
-    strcpy(&b, "\x1b7\x1b[");
-    cat_num(&b, rows);
-    strcat(&b, ";1H\x1b[0m\x1b[7m");
-    strcat(&b, " mux ");
-    strcat(&b, &WIN_NAME);
-    strcat(&b, " | win ");
-    cat_num(&b, load64(&WIN_ACT) + 1);
-    strcat(&b, "/");
-    cat_num(&b, load64(&WIN_CNT));
-    strcat(&b, " | ^b c n p & d ");
-    strcat(&b, "\x1b[0m\x1b8");
-    cwrite(1, &b, slen(&b));
+fn find_nl(buf: i64, from: i64, n: i64) -> i64 {
+    let j: i64 = from;
+    while j < n && load8(buf + j) != 10 { j = j + 1; }
+    return j;
+}
+let WIN_NAME: [64] byte = 0;
+
+fn isplit(fd: i64, v: i64) -> i64 {
+    let b: [32] byte = 0;
+    store8(&b, RS);
+    strcpy(&b + 1, "SPLIT ");
+    cat_num(&b, v);
+    strcat(&b, "\n");
+    cwrite(fd, &b, slen(&b));
+    return 0;
+}
+
+fn key_send(fd: i64, ch: i64) -> i64 {
+    let b: [32] byte = 0;
+    store8(&b, RS);
+    strcpy(&b + 1, "K ");
+    cat_num(&b, ch);
+    strcat(&b, "\n");
+    cwrite(fd, &b, slen(&b));
     return 0;
 }
 
 fn handle_ctrl(fd: i64, ch: i64) -> i64 {
     if ch == 100 { return 1; }
-    let b: [32] byte = 0;
-    if ch == 99 { store8(&b, RS); strcpy(&b + 1, "NEW\n"); cwrite(fd, &b, slen(&b)); }
-    if ch == 38 { store8(&b, RS); strcpy(&b + 1, "CLOSE\n"); cwrite(fd, &b, slen(&b)); }
-    if ch == 110 {
-        let nx: i64 = (load64(&WIN_ACT) + 1) % load64(&WIN_CNT);
-        store8(&b, RS); strcpy(&b + 1, "SW "); cat_num(&b, nx); strcat(&b, "\n");
-        cwrite(fd, &b, slen(&b));
-    }
-    if ch == 112 {
-        let pv: i64 = (load64(&WIN_ACT) + load64(&WIN_CNT) - 1) % load64(&WIN_CNT);
-        store8(&b, RS); strcpy(&b + 1, "SW "); cat_num(&b, pv); strcat(&b, "\n");
-        cwrite(fd, &b, slen(&b));
-    }
-    if ch == 91 {
-        store64(&PGNO, load64(&PGNO) + 1);
-        store8(&b, RS); strcpy(&b + 1, "PAGE "); cat_num(&b, load64(&PGNO)); strcat(&b, "\n");
-        cwrite(fd, &b, slen(&b));
-    }
-    if ch == 93 {
-        if load64(&PGNO) > 0 { store64(&PGNO, load64(&PGNO) - 1); }
-        store8(&b, RS); strcpy(&b + 1, "PAGE "); cat_num(&b, load64(&PGNO)); strcat(&b, "\n");
+    if ch == 37 { isplit(fd, 1); }
+    if ch == 34 { isplit(fd, 2); }
+    if ch == 111 {
+        let b: [32] byte = 0;
+        store8(&b, RS);
+        strcpy(&b + 1, "FOC\n");
         cwrite(fd, &b, slen(&b));
     }
     return 0;
@@ -461,12 +691,12 @@ fn cmd_attach(name: i64) -> i64 {
     if un_connect(fd, &sp) < 0 { print("没有这个会话："); print(name); print("\n"); return 1; }
     let sv: [64] byte = 0;
     term_raw(0, &sv);
+    cwrite(1, "\x1b[2J\x1b[H", 7);
     set_nonblock(0);
     set_nonblock(fd);
     let prefix: i64 = 0;
     let lastsz: i64 = 0;
     while 1 {
-        # 尺寸变化就同步给 pane
         let ws: [8] i64 = 0;
         syscall(SN_IOCTL, 1, TIOCGWINSZ, &ws, 0, 0, 0);
         let rr: i64 = load8(&ws) + (load8(&ws + 1) << 8);
@@ -486,6 +716,7 @@ fn cmd_attach(name: i64) -> i64 {
             cwrite(fd, &b, slen(&b));
         }
         let n: i64 = cread(fd, &GB, 4096);
+        if n == 0 { break; }
         if n > 0 {
             let i: i64 = 0;
             while i < n {
@@ -496,62 +727,51 @@ fn cmd_attach(name: i64) -> i64 {
                     store64(&PEND, load64(&PEND) - 1);
                     i = i + 1;
                 } else if load8(&GB + i) == RS {
-                    let j: i64 = i + 1;
-                    while j < n && load8(&GB + j) != 10 { j = j + 1; }
+                    let j: i64 = find_nl(&GB, i + 1, n);
                     let cmd: [64] byte = 0;
                     let q: i64 = 0;
-                    while i + 1 + q < j { store8(&cmd + q, load8(&GB + i + 1 + q)); q = q + 1; }
+                    while i + 1 + q < j {
+                        store8(&cmd + q, load8(&GB + i + 1 + q));
+                        q = q + 1;
+                    }
                     store8(&cmd + q, 0);
-                    if s_starts(&cmd, "WIN ") == 1 {
-                        let f: [16] byte = 0;
-                        let f2: [16] byte = 0;
-                        let f3: [64] byte = 0;
-                        tok(&cmd + 4, 0, &f);
-                        tok(&cmd + 4, 1, &f2);
-                        tok(&cmd + 4, 2, &f3);
-                        store64(&WIN_ACT, atoi(&f));
-                        store64(&WIN_CNT, atoi(&f2));
-                        strcpy(&WIN_NAME, &f3);
-                        draw_status();
-                    } else if s_starts(&cmd, "CHUNK ") == 1 {
-                        let f: [16] byte = 0;
-                        let f2: [16] byte = 0;
-                        tok(&cmd + 6, 0, &f);
-                        tok(&cmd + 6, 1, &f2);
-                        store64(&PEND, atoi(&f2));
+                    if s_starts(&cmd, "FRAME ") == 1 {
+                        store64(&PEND, atoi(&cmd + 6));
                     } else if streq(&cmd, "CLR") == 1 {
                         cwrite(1, "\x1b[2J\x1b[H", 7);
                     }
                     i = j + 1;
                 } else {
-                    let one: [1] byte = 0;
-                    store8(&one, load8(&GB + i));
-                    cwrite(1, &one, 1);
+                    let one2: [1] byte = 0;
+                    store8(&one2, load8(&GB + i));
+                    cwrite(1, &one2, 1);
                     i = i + 1;
                 }
             }
         }
-        if n == 0 { break; }
         let k: i64 = cread(0, &GB2, 256);
         if k > 0 {
-            let i: i64 = 0;
-            while i < k {
-                let ch: i64 = load8(&GB2 + i);
+            let i2: i64 = 0;
+            while i2 < k {
+                let ch: i64 = load8(&GB2 + i2);
                 if prefix == 1 {
                     prefix = 0;
                     let rc: i64 = handle_ctrl(fd, ch);
-                    if rc == 1 { cwrite(1, "\x1b[2J\x1b[H", 7); term_restore(0, &sv); print("[已分离]\n"); return 0; }
+                    if rc == 1 {
+                        cwrite(1, "\x1b[2J\x1b[H", 7);
+                        term_restore(0, &sv);
+                        print("[已分离]\n");
+                        return 0;
+                    }
                 } else if ch == 2 {
                     prefix = 1;
                 } else {
-                    let one: [1] byte = 0;
-                    store8(&one, ch);
-                    cwrite(fd, &one, 1);
+                    key_send(fd, ch);
                 }
-                i = i + 1;
+                i2 = i2 + 1;
             }
         }
-        sleep_ms(2);
+        sleep_ms(3);
     }
     term_restore(0, &sv);
     return 0;
@@ -592,8 +812,6 @@ fn cmd_new(name: i64) -> i64 {
     syscall(SN_LISTEN, fd, 4, 0, 0, 0, 0);
     strcpy(&SESSNAME, name);
     spawn_pane(0);
-    store64(&PCN, 1);
-    store64(&PAC, 0);
     let pid: i64 = syscall(SN_FORK, 0, 0, 0, 0, 0, 0);
     if pid > 0 {
         print("会话 ");
@@ -639,8 +857,6 @@ fn cmd_kill(name: i64) -> i64 {
 
 fn cmd_run() -> i64 {
     spawn_pane(0);
-    store64(&PCN, 1);
-    store64(&PAC, 0);
     set_nonblock(0);
     while 1 {
         let n: i64 = cread(load64(&PM), &GB, 4096);
