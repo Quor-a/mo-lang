@@ -201,6 +201,13 @@ fn pty_open(mfd: i64, spath: i64) -> i64 {
     return 0;
 }
 
+let GRID: [262144] byte = 0;  # 8 屏（4 pane × 主/备）× 40 行 × 100 列 × 5 字节
+let ALT: [4] i64 = 0;         # 每 pane 当前屏：0 主 / 1 备用
+let HIST: [524288] byte = 0;  # 4 pane × 200 行 × 100 列 × 5 字节 滚动历史
+let HW: [8] i64 = 0;          # 历史写指针
+let HC: [8] i64 = 0;          # 历史行数
+let VIEW: [8] i64 = 0;        # 回看偏移（0=实时）
+
 fn spawn_pane(slot: i64) -> i64 {
     let sp: [128] byte = 0;
     let mp: [8] i64 = 0;
@@ -240,21 +247,29 @@ fn spawn_pane(slot: i64) -> i64 {
     store64(&PM + slot * 8, load64(&mp));
     store64(&PP + slot * 8, pid);
     store64(&PL + slot * 8, 0);
+    let gi: i64 = 0;
+    while gi < 65536 { store8(&GRID + slot * 65536 + gi, 0); gi = gi + 1; }
+    gi = 0;
+    while gi < 131072 { store8(&HIST + slot * 131072 + gi, 0); gi = gi + 1; }
+    store64(&ALT + slot * 8, 0);
+    store64(&HW + slot * 8, 0);
+    store64(&HC + slot * 8, 0);
+    store64(&VIEW + slot * 8, 0);
     set_nonblock(load64(&PM + slot * 8));
     return 0;
 }
 
 # ================= 屏幕模型 v4：行渲染 + 同屏分屏 =================
 # 每个 pane 一条 128 行的行缓冲（每行 512 字节定长）
-let GRID: [131072] byte = 0;  # 4 屏 × 40 行 × 100 列 × 5 字节（宽 + 3×UTF8 + 属性）
-let ALT: [4] i64 = 0;         # 每 pane 当前屏：0 主 / 1 备用
-let HIST: [262144] byte = 0;  # 2 pane × 200 行 × 100 列 × 5 字节 滚动历史
-let HW: [8] i64 = 0;          # 历史写指针
-let HC: [8] i64 = 0;          # 历史行数
-let VIEW: [8] i64 = 0;        # 回看偏移（0=实时）
 let ST: [4] i64 = 0;          # 滚动区上边界（0-based）
 let SB: [4] i64 = 0;          # 滚动区下边界
 let ZOOM: [8] i64 = 0;        # 焦点 pane 临时全屏
+let PN: [8] i64 = 0;          # pane 数量 1..4
+let FMT: [8] i64 = 0;         # 分屏方向 1 竖 / 2 横
+let RC: [8] i64 = 0;          # 每 pane 起始列
+let RR: [8] i64 = 0;          # 每 pane 起始行
+let RW: [8] i64 = 0;          # 每 pane 宽
+let RH: [8] i64 = 0;          # 每 pane 高
 let GR: [8] i64 = 0;          # 按 slot = pane*2 + 屏
 let GC: [8] i64 = 0;
 let GATTR: [8] i64 = 0;
@@ -301,7 +316,7 @@ fn gclear_line(p: i64, r: i64) -> i64 {
 
 fn gclear_all() -> i64 {
     let p: i64 = 0;
-    while p < 2 {
+    while p < 4 {
         let r: i64 = 0;
         while r < 40 {
             gclear_line(p, r);
@@ -709,6 +724,7 @@ fn ghist_line(p: i64, abs: i64, w: i64, attr: i64) -> i64 {
         let b1: i64 = load8(&HIST + hcell(p, idx, c) + 2);
         let b2: i64 = load8(&HIST + hcell(p, idx, c) + 3);
         if cw == 0 {
+            if b0 == 0 { fws(" "); }
             c = c + 1;
         } else {
             let bb0: i64 = b0;
@@ -766,6 +782,7 @@ fn gline(p: i64, r: i64, w: i64, attr: i64) -> i64 {
             b2 = load8(&GRID + gcell(p, r, c) + 3);
         }
         if cw == 0 {
+            if b0 == 0 { fws(" "); }
             c = c + 1;
         } else {
             if b0 < 32 { b0 = 32; b1 = 0; b2 = 0; cw = 1; }
@@ -781,53 +798,103 @@ fn gline(p: i64, r: i64, w: i64, attr: i64) -> i64 {
     return 0;
 }
 
+fn pane_row(p: i64, fr: i64, w: i64) -> i64 {
+    let rr: i64 = load64(&RR + p * 8);
+    let rh: i64 = load64(&RH + p * 8);
+    let r: i64 = fr - rr;
+    if r < 0 { return 0; }
+    if r >= rh { return 0; }
+    return gvline(p, r, w, 0);
+}
+
 fn render(c: i64) -> i64 {
     store64(&FRL, 0);
     let rows: i64 = load64(&ROWS);
     let cols: i64 = load64(&COLS);
-    let sp: i64 = load64(&SPLIT);
+    let pn: i64 = load64(&PN);
+    let zo: i64 = load64(&ZOOM);
     let fr: i64 = 0;
     while fr < rows - 1 {
         fws("\x1b["); fwn(fr + 1); fws(";1H\x1b[0m");
-        if load64(&ZOOM) == 1 {
-            gvline(load64(&FOC), fr, cols, 0);
-        } else if sp == 0 {
-            gvline(0, fr, cols, 0);
-        } else if sp == 1 {
-            gvline(0, fr, load64(&GCOLS), 0);
-            fws("|");
-            gvline(1, fr, cols - load64(&GCOLS) - 1, 0);
-        } else {
-            let l1: i64 = (rows - 1) / 2;
-            if fr == l1 {
-                fws("--------");
-            } else if fr < l1 {
-                gvline(0, fr, cols, 0);
+        if zo == 1 {
+            let z: i64 = load64(&FOC);
+            let rhz: i64 = load64(&RH + z * 8);
+            let rrz: i64 = load64(&RR + z * 8);
+            if fr - rrz >= 0 && fr - rrz < rhz { gvline(z, fr - rrz, cols, 0); }
+        } else if pn <= 1 {
+            pane_row(0, fr, cols);
+        } else if pn == 2 {
+            if load64(&FMT) == 1 {
+                pane_row(0, fr, load64(&RW));
+                fws("|");
+                pane_row(1, fr, cols - load64(&RW) - 1);
             } else {
-                gvline(1, fr - l1 - 1, cols, 0);
+                let rr1: i64 = load64(&RR + 8);
+                if fr == rr1 - 1 {
+                    fws("--------");
+                } else {
+                    pane_row(0, fr, cols);
+                    pane_row(1, fr, cols);
+                }
+            }
+        } else if pn == 3 {
+            if load64(&FMT) == 1 {
+                let w0b: i64 = load64(&RW);
+                let rr2b: i64 = load64(&RR + 16);
+                pane_row(0, fr, w0b);
+                fws("|");
+                if fr == rr2b - 1 {
+                    fws("--------------------------");
+                } else if fr < rr2b - 1 {
+                    pane_row(1, fr, cols - w0b - 1);
+                } else {
+                    pane_row(2, fr, cols - w0b - 1);
+                }
+            } else {
+                let rr1c: i64 = load64(&RR + 8);
+                let w0c: i64 = load64(&RW + 8);
+                if fr < rr1c {
+                    pane_row(0, fr, cols);
+                } else if fr == rr1c - 1 {
+                    fws("--------");
+                } else {
+                    pane_row(1, fr, w0c);
+                    fws("|");
+                    pane_row(2, fr, cols - w0c - 1);
+                }
+            }
+        } else {
+            let rr2d: i64 = load64(&RR + 16);
+            let w0: i64 = load64(&RW);
+            if fr == rr2d - 1 {
+                let q1: i64 = 0;
+                while q1 < cols { fws("-"); q1 = q1 + 1; }
+            } else if fr < rr2d {
+                pane_row(0, fr, w0);
+                fws("|");
+                pane_row(1, fr, cols - w0 - 1);
+            } else {
+                pane_row(2, fr, w0);
+                fws("|");
+                pane_row(3, fr, cols - w0 - 1);
             }
         }
         fws("\x1b[K");
         fr = fr + 1;
     }
     fws("\x1b["); fwn(rows); fws(";1H\x1b[7m mux "); fws(&SESSNAME);
-    if sp == 0 { fws(" | split off"); } else if sp == 1 { fws(" | split v"); } else { fws(" | split h"); }
+    fws(" | panes "); fwn(pn);
+    if load64(&FMT) == 1 { fws(" v"); } else { fws(" h"); }
     fws(" | focus "); fwn(load64(&FOC) + 1);
-    if load64(&ZOOM) == 1 { fws(" | zoom"); }
+    if zo == 1 { fws(" | zoom"); }
     if load64(&VIEW + load64(&FOC) * 8) > 0 { fws(" | view "); fwn(load64(&VIEW + load64(&FOC) * 8)); }
-    fws(" | ^b % \" o d \x1b[0m\x1b[K");
-    # 光标落到焦点 pane
-    let gr: i64 = load64(&GR + load64(&FOC) * 8);
-    let gc: i64 = load64(&GC + load64(&FOC) * 8);
-    let cx: i64 = 1;
-    let cy: i64 = gr + 1;
-    if sp == 1 {
-        if load64(&FOC) == 1 { cx = load64(&GCOLS) + 2; }
-    } else if sp == 2 {
-        let l2: i64 = (rows - 1) / 2;
-        if load64(&FOC) == 1 { cy = l2 + 2 + gr; }
-    }
-    fws("\x1b["); fwn(cy); fws(";"); fwn(cx + gc); fws("H");
+    fws(" | ^b % \" o z [ ] q d \x1b[0m\x1b[K");
+    let zf: i64 = load64(&FOC);
+    let gr: i64 = load64(&GR + gslot(zf) * 8);
+    let gc: i64 = load64(&GC + gslot(zf) * 8);
+    let cy: i64 = load64(&RR + zf * 8) + gr + 1;
+    let cx: i64 = load64(&RC + zf * 8) + gc + 1;
+    fws("\x1b["); fwn(cy); fws(";"); fwn(cx); fws("H");
     let b: [40] byte = 0;
     store8(&b, RS);
     strcpy(&b + 1, "FRAME ");
@@ -838,12 +905,35 @@ fn render(c: i64) -> i64 {
     return 0;
 }
 
+fn mp_copy(from: i64, to: i64) -> i64 {
+    let i: i64 = 0;
+    let fb: i64 = from * 65536;
+    let tb: i64 = to * 65536;
+    while i < 65536 { store8(&GRID + tb + i, load8(&GRID + fb + i)); i = i + 1; }
+    i = 0;
+    let fh: i64 = from * 131072;
+    let th: i64 = to * 131072;
+    while i < 131072 { store8(&HIST + th + i, load8(&HIST + fh + i)); i = i + 1; }
+    store64(&ALT + to * 8, load64(&ALT + from * 8));
+    store64(&HW + to * 8, load64(&HW + from * 8));
+    store64(&HC + to * 8, load64(&HC + from * 8));
+    store64(&VIEW + to * 8, load64(&VIEW + from * 8));
+    store64(&PM + to * 8, load64(&PM + from * 8));
+    store64(&PP + to * 8, load64(&PP + from * 8));
+    store64(&PL + to * 8, load64(&PL + from * 8));
+    store64(&ST + to * 8, load64(&ST + from * 8));
+    store64(&SB + to * 8, load64(&SB + from * 8));
+    return 0;
+}
+
 fn set_split_size() -> i64 {
     let rows: i64 = load64(&ROWS);
     let cols: i64 = load64(&COLS);
-    let sp: i64 = load64(&SPLIT);
+    let pn: i64 = load64(&PN);
+    let fmt: i64 = load64(&FMT);
+    let h: i64 = rows - 1;
+    let z: i64 = load64(&FOC);
     if load64(&ZOOM) == 1 {
-        let z: i64 = load64(&FOC);
         store64(&GCOLS + z * 8, cols);
         store64(&GROWS + z * 8, rows - 1);
         store64(&ST + z * 8, 0);
@@ -853,42 +943,61 @@ fn set_split_size() -> i64 {
         syscall(SN_IOCTL, load64(&PM + z * 8), TIOCSWINSZ, &wsz, 0, 0, 0);
         return 0;
     }
-    if sp == 0 {
-        store64(&GCOLS, cols); store64(&GROWS, rows - 1);
-        store64(&GCOLS + 8, cols); store64(&GROWS + 8, rows - 1);
-        let ws0: [4] i64 = 0;
-        store8(&ws0, rows - 1); store8(&ws0 + 2, cols);
-        syscall(SN_IOCTL, load64(&PM), TIOCSWINSZ, &ws0, 0, 0, 0);
-    } else if sp == 1 {
-        let w1: i64 = cols / 2 - 1;
-        let w2: i64 = cols - 1 - w1;
-        store64(&GCOLS, w1); store64(&GROWS, rows - 1);
-        store64(&GCOLS + 8, w2); store64(&GROWS + 8, rows - 1);
-        let ws1: [4] i64 = 0;
-        store8(&ws1, rows - 1); store8(&ws1 + 2, w1);
-        syscall(SN_IOCTL, load64(&PM), TIOCSWINSZ, &ws1, 0, 0, 0);
-        if load64(&PM + 8) > 0 {
-            let wsb: [4] i64 = 0;
-            store8(&wsb, rows - 1); store8(&wsb + 2, w2);
-            syscall(SN_IOCTL, load64(&PM + 8), TIOCSWINSZ, &wsb, 0, 0, 0);
+    if pn <= 1 {
+        store64(&RR, 0); store64(&RC, 0); store64(&RW, cols); store64(&RH, h);
+    } else if pn == 2 {
+        if fmt == 1 {
+            let w0: i64 = cols / 2 - 1;
+            let w1: i64 = cols - 1 - w0;
+            store64(&RR, 0); store64(&RC, 0); store64(&RW, w0); store64(&RH, h);
+            store64(&RR + 8, 0); store64(&RC + 8, w0 + 1); store64(&RW + 8, w1); store64(&RH + 8, h);
+        } else {
+            let h0: i64 = (h - 1) / 2;
+            let h1: i64 = h - 1 - h0;
+            store64(&RR, 0); store64(&RC, 0); store64(&RW, cols); store64(&RH, h0);
+            store64(&RR + 8, h0 + 1); store64(&RC + 8, 0); store64(&RW + 8, cols); store64(&RH + 8, h1);
+        }
+    } else if pn == 3 {
+        if fmt == 1 {
+            let w0b: i64 = cols / 2 - 1;
+            let w1b: i64 = cols - 1 - w0b;
+            let h0b: i64 = (h - 1) / 2;
+            let h1b: i64 = h - 1 - h0b;
+            store64(&RR, 0); store64(&RC, 0); store64(&RW, w0b); store64(&RH, h);
+            store64(&RR + 8, 0); store64(&RC + 8, w0b + 1); store64(&RW + 8, w1b); store64(&RH + 8, h0b);
+            store64(&RR + 16, h0b + 1); store64(&RC + 16, w0b + 1); store64(&RW + 16, w1b); store64(&RH + 16, h1b);
+        } else {
+            let h0c: i64 = h / 2 - 1;
+            let h1c: i64 = h - 1 - h0c;
+            let w0c: i64 = cols / 2 - 1;
+            let w1c: i64 = cols - 1 - w0c;
+            store64(&RR, 0); store64(&RC, 0); store64(&RW, cols); store64(&RH, h0c);
+            store64(&RR + 8, h0c + 1); store64(&RC + 8, 0); store64(&RW + 8, w0c); store64(&RH + 8, h1c);
+            store64(&RR + 16, h0c + 1); store64(&RC + 16, w0c + 1); store64(&RW + 16, w1c); store64(&RH + 16, h1c);
         }
     } else {
-        let l1: i64 = (rows - 1) / 2;
-        let l2: i64 = rows - 1 - l1;
-        store64(&GCOLS, cols); store64(&GROWS, l1);
-        store64(&GCOLS + 8, cols); store64(&GROWS + 8, l2);
-        let ws2: [4] i64 = 0;
-        store8(&ws2, l1); store8(&ws2 + 2, cols);
-        syscall(SN_IOCTL, load64(&PM), TIOCSWINSZ, &ws2, 0, 0, 0);
-        if load64(&PM + 8) > 0 {
-            let wsc: [4] i64 = 0;
-            store8(&wsc, l2); store8(&wsc + 2, cols);
-            syscall(SN_IOCTL, load64(&PM + 8), TIOCSWINSZ, &wsc, 0, 0, 0);
-        }
+        let h0d: i64 = (h - 1) / 2;
+        let h1d: i64 = h - 1 - h0d;
+        let w0d: i64 = cols / 2 - 1;
+        let w1d: i64 = cols - 1 - w0d;
+        store64(&RR, 0); store64(&RC, 0); store64(&RW, w0d); store64(&RH, h0d);
+        store64(&RR + 8, 0); store64(&RC + 8, w0d + 1); store64(&RW + 8, w1d); store64(&RH + 8, h0d);
+        store64(&RR + 16, h0d + 1); store64(&RC + 16, 0); store64(&RW + 16, w0d); store64(&RH + 16, h1d);
+        store64(&RR + 24, h0d + 1); store64(&RC + 24, w0d + 1); store64(&RW + 24, w1d); store64(&RH + 24, h1d);
     }
-    store64(&ST, 0); store64(&SB, load64(&GROWS) - 1);
-    store64(&ST + 8, 0); store64(&SB + 8, load64(&GROWS + 8) - 1);
-    gclear_all();
+    let p: i64 = 0;
+    while p < 4 {
+        store64(&GCOLS + p * 8, load64(&RW + p * 8));
+        store64(&GROWS + p * 8, load64(&RH + p * 8));
+        store64(&ST + p * 8, 0);
+        store64(&SB + p * 8, load64(&RH + p * 8) - 1);
+        if load64(&PM + p * 8) > 0 {
+            let ws: [4] i64 = 0;
+            store8(&ws, load64(&RH + p * 8)); store8(&ws + 2, load64(&RW + p * 8));
+            syscall(SN_IOCTL, load64(&PM + p * 8), TIOCSWINSZ, &ws, 0, 0, 0);
+        }
+        p = p + 1;
+    }
     return 0;
 }
 
@@ -910,20 +1019,37 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
         let t: [1] byte = 0;
         store8(&t, v);
         cwrite(load64(&PM + load64(&FOC) * 8), &t, 1);
+    } else if streq(&cmd, "PCLOSE") == 1 {
+        let pn2: i64 = load64(&PN);
+        if pn2 > 1 {
+            let f2: i64 = load64(&FOC);
+            let lst: i64 = pn2 - 1;
+            cclose(load64(&PM + f2 * 8));
+            store64(&PM + f2 * 8, 0);
+            if f2 != lst { mp_copy(lst, f2); }
+            store64(&PN, pn2 - 1);
+            if load64(&FOC) >= pn2 - 1 { store64(&FOC, pn2 - 2); }
+            set_split_size();
+            store64(&DIRTY, 1);
+        }
     } else if s_starts(&cmd, "SPLIT ") == 1 {
         let v: i64 = atoi(&cmd + 6);
-        if load64(&PM + 8) <= 0 { spawn_pane(1); }
-        store64(&SPLIT, v);
-        store64(&FOC, 1);
+        let pn: i64 = load64(&PN);
+        if pn < 4 {
+            spawn_pane(pn);
+            store64(&PN, pn + 1);
+            store64(&FOC, pn);
+        }
+        store64(&FMT, v);
         set_split_size();
         store64(&DIRTY, 1);
     } else if streq(&cmd, "FOC") == 1 {
-        if load64(&SPLIT) > 0 {
-            if load64(&FOC) == 0 { store64(&FOC, 1); } else { store64(&FOC, 0); }
+        if load64(&PN) > 1 {
+            store64(&FOC, (load64(&FOC) + 1) % load64(&PN));
         }
         store64(&DIRTY, 1);
     } else if streq(&cmd, "ZOOM") == 1 {
-        if load64(&SPLIT) > 0 {
+        if load64(&PN) > 1 {
             if load64(&ZOOM) == 1 { store64(&ZOOM, 0); } else { store64(&ZOOM, 1); }
             set_split_size();
             store64(&DIRTY, 1);
@@ -993,14 +1119,16 @@ fn serve(c: i64) -> i64 {
     set_nonblock(c);
     store64(&ROWS, 24);
     store64(&COLS, 80);
-    store64(&SPLIT, 0);
+    store64(&PN, 1);
+    store64(&FMT, 1);
     store64(&FOC, 0);
     store64(&IBN, 0);
     set_split_size();
     render(c);
     while 1 {
         let i: i64 = 0;
-        while i < 2 {
+        let np: i64 = load64(&PN);
+        while i < np {
             if load64(&PM + i * 8) > 0 {
                 let n: i64 = cread(load64(&PM + i * 8), &GB, 4096);
                 if n > 0 {
@@ -1105,6 +1233,11 @@ fn handle_ctrl(fd: i64, ch: i64) -> i64 {
         let b6: [32] byte = 0;
         store8(&b6, RS); strcpy(&b6 + 1, "SCROLL 0\n");
         cwrite(fd, &b6, slen(&b6));
+    }
+    if ch == 38 {
+        let b8: [32] byte = 0;
+        store8(&b8, RS); strcpy(&b8 + 1, "PCLOSE\n");
+        cwrite(fd, &b8, slen(&b8));
     }
     if ch == 122 {
         let b7: [32] byte = 0;
