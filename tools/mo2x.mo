@@ -5698,6 +5698,20 @@ fn is_libc_clash(nm: i64) -> i64 {
     # v1.1190: 补全 libc 撞名表 —— puts 撞 glibc（签名不兼容 → 链接期未定义行为/静默错码）
     if streq(nm, "puts") == 1 { return 1; }
     if streq(nm, "printf") == 1 { return 1; }
+    # v1.1231: 补 10 个此前漏掉的撞名（strncmp/strncpy 在 include <string.h> 后
+    # 直接是 "static declaration follows non-static declaration"，编译失败）
+    if streq(nm, "strncmp") == 1 { return 1; }
+    if streq(nm, "strncpy") == 1 { return 1; }
+    if streq(nm, "strrev") == 1 { return 1; }
+    if streq(nm, "strdup") == 1 { return 1; }
+    if streq(nm, "strndup") == 1 { return 1; }
+    if streq(nm, "malloc") == 1 { return 1; }
+    if streq(nm, "calloc") == 1 { return 1; }
+    if streq(nm, "realloc") == 1 { return 1; }
+    if streq(nm, "free") == 1 { return 1; }
+    if streq(nm, "rand") == 1 { return 1; }
+    if streq(nm, "srand") == 1 { return 1; }
+    if streq(nm, "abort") == 1 { return 1; }
     if streq(nm, "putchar") == 1 { return 1; }
     if streq(nm, "malloc") == 1 { return 1; }
     if streq(nm, "free") == 1 { return 1; }
@@ -8935,6 +8949,21 @@ fn emit_header() -> i64 {
         line("static void mo_obad(long long i,long long n){fprintf(stderr,\"OOB i=%lld n=%lld\\n\",i,n);exit(1);}");
         line("static long long mo_oob(long long i,long long n){ if(i<0){ i+=n; } if(i<0||i>=n){ mo_obad(i,n); } return i; }");
         line("#if defined(__aarch64__)");
+        # v1.1232: aarch64 musl 没有 ucontext（swapcontext/getcontext/makecontext
+        # 未定义 → ld.lld undefined symbol），csp.mo/actor.mo 在这台机器上直接
+        # 链不起来。这里按 glibc 常用偏移给出极简实现：uc_link@8 ss_sp@16
+        # ss_size@32，寄存器区 @64 起 168 字节（与 mo_ctx_swap 同布局）。
+        line("static unsigned char __mo_uc_scratch[168];");
+        line("void mo_uctx_done(void){ exit(0); }");
+        line("long long mo_ctx_swap(unsigned char* a, unsigned char* b);");
+        line("void mo_uctx_tramp(void);");
+        line("long long mo_ctx_save(unsigned char* c);");
+        line("__asm__(\".text\\n.p2align 2\\nmo_uctx_tramp:\\nblr x20\\ncbz x19, 9f\\nadrp x0, __mo_uc_scratch\\nadd x0, x0, :lo12:__mo_uc_scratch\\nmov x1, x19\\nbl mo_ctx_swap\\n9:\\nbl mo_uctx_done\\n\");");
+        line("__asm__(\".text\\n.p2align 2\\nmo_ctx_save:\\nstp x19,x20,[x0,#0]\\nstp x21,x22,[x0,#16]\\nstp x23,x24,[x0,#32]\\nstp x25,x26,[x0,#48]\\nstp x27,x28,[x0,#64]\\nstp x29,x30,[x0,#80]\\nmov x9,sp\\nstr x9,[x0,#96]\\nstp d8,d9,[x0,#104]\\nstp d10,d11,[x0,#120]\\nstp d12,d13,[x0,#136]\\nstp d14,d15,[x0,#152]\\nmov x0,#0\\nret\\n\");");
+        line("int getcontext(unsigned char* p){ mo_ctx_save(p+64); return 0; }");
+        line("int swapcontext(unsigned char* a, unsigned char* b){ mo_ctx_swap(a+64, b+64); return 0; }");
+        line("int setcontext(unsigned char* p){ mo_ctx_swap(__mo_uc_scratch, p+64); return 0; }");
+        line("int makecontext(unsigned char* p, unsigned char* fn, long long argc){ int i; unsigned char* c=p+64; long long sz=*(long long*)(p+32); (void)argc; for(i=0;i<168;i++) c[i]=0; *(unsigned char**)(c+0)=*(unsigned char**)(p+8); *(unsigned char**)(c+8)=fn; *(unsigned char**)(c+88)=(unsigned char*)mo_uctx_tramp; *(long long*)(c+96)=(long long)(*(unsigned char**)(p+16)) + sz - 32; return 0; }");
         line("__asm__(\".text\\n.p2align 2\\nmo_ctx_swap:\\nstp x19,x20,[x0,#0]\\nstp x21,x22,[x0,#16]\\nstp x23,x24,[x0,#32]\\nstp x25,x26,[x0,#48]\\nstp x27,x28,[x0,#64]\\nstp x29,x30,[x0,#80]\\nmov x9,sp\\nstr x9,[x0,#96]\\nstp d8,d9,[x0,#104]\\nstp d10,d11,[x0,#120]\\nstp d12,d13,[x0,#136]\\nstp d14,d15,[x0,#152]\\nldp x19,x20,[x1,#0]\\nldp x21,x22,[x1,#16]\\nldp x23,x24,[x1,#32]\\nldp x25,x26,[x1,#48]\\nldp x27,x28,[x1,#64]\\nldp x29,x30,[x1,#80]\\nldr x9,[x1,#96]\\nmov sp,x9\\nldp d8,d9,[x1,#104]\\nldp d10,d11,[x1,#120]\\nldp d12,d13,[x1,#136]\\nldp d14,d15,[x1,#152]\\nbr x30\\n\");");
         line("#else");
         line("static long long mo_ctx_swap(unsigned char* a, unsigned char* b){ (void)a; (void)b; return 0; }");

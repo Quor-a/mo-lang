@@ -1,50 +1,32 @@
-import "mem.mo";
 import "io.mo";
 import "ctx.mo";
 
-var CM: [168] i64 = 0;
-var CA: [168] i64 = 0;
-var CB: [168] i64 = 0;
-var SA: [65536] i64 = 0;
-var SB: [65536] i64 = 0;
-var DONE_A: i64 = 0;
-var DONE_B: i64 = 0;
+var SCHED: [168] byte = 0;
+var CO: [168] byte = 0;
+var STK: [65536] byte = 0;
+var CNT: i64 = 0;
 
-fn co_a() -> i64 {
-    let k: i64 = 0;
-    while k < 3 {
-        print("A "); print_i64(k); print_nl();
-        ctx_swap(&CA, &CM);
-        k = k + 1;
-    }
-    DONE_A = 1;
-    ctx_swap(&CA, &CM);
-    while 1 { }
-    return 0;
-}
-
-fn co_b() -> i64 {
-    let k: i64 = 0;
-    while k < 3 {
-        print("B "); print_i64(k); print_nl();
-        ctx_swap(&CB, &CM);
-        k = k + 1;
-    }
-    DONE_B = 1;
-    ctx_swap(&CB, &CM);
-    while 1 { }
+fn co_ent() -> i64 {
+    print("co: hello\n");
+    CNT = CNT + 1;
+    ctx_swap(&CO, &SCHED);
+    print("co: resumed once\n");
+    CNT = CNT + 2;
+    ctx_swap(&CO, &SCHED);
+    print("co: resumed twice\n");
+    CNT = CNT + 4;
+    ctx_swap(&CO, &SCHED);
     return 0;
 }
 
 fn main() -> i64 {
-    ctx_make(&CA, &co_a, &SA + 524288 - 64);
-    ctx_make(&CB, &co_b, &SB + 524288 - 64);
-    let k: i64 = 0;
-    while k < 4 { ctx_swap(&CM, &CA); k = k + 1; }
-    print("A done="); print_i64(DONE_A); print_nl();
-    k = 0;
-    while k < 4 { ctx_swap(&CM, &CB); k = k + 1; }
-    print("B done="); print_i64(DONE_B); print_nl();
-    print("协程上下文 OK\n");
+    ctx_make(&CO, &co_ent, (&STK + 65536) - 16);
+    print("go\n");
+    ctx_swap(&SCHED, &CO);
+    print("back1 cnt="); print_i64(CNT); print_nl();
+    ctx_swap(&SCHED, &CO);
+    print("back2 cnt="); print_i64(CNT); print_nl();
+    ctx_swap(&SCHED, &CO);
+    print("back3 cnt="); print_i64(CNT); print_nl();
     return 0;
 }

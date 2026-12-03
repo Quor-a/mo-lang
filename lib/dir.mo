@@ -17,6 +17,9 @@ var DT_UNKNOWN: i64 = 0;
 var DT_REG: i64 = 8;
 var DT_DIR: i64 = 4;
 
+var dl_name: [300] byte = 0;
+var si_buf: [112] byte = 0;
+# 函数内的 [256]/[112] 数组在 aarch64 上会踩栈（本项目实测），统一用全局
 var d_fd: i64 = 0;
 var d_buf: [65536] byte = 0;
 var d_len: i64 = 0;
@@ -41,12 +44,16 @@ fn dir_next(name: i64, ty: i64) -> i64 {
         }
         let base: i64 = &d_buf + d_pos;
         let reclen: i64 = load8(base + 16) + load8(base + 17) * 256;
-        if reclen == 0 { return 0; }
+        # 防御：reclen 必须是 [19, 剩余长度] 之间的一条完整记录。
+        # 越界/错位时**返回 0（当成遍历结束）而不是继续推进** ——
+        # 否则 d_pos 用错误的 reclen 前进，会变成"永远读不完"的挂死。
+        if reclen < 19 { return 0; }
+        if d_pos + reclen > d_len { return 0; }
         let t: i64 = load8(base + 18);
         if ty != 0 { store64(ty, t); }
         # 拷名字
         let i: i64 = 0;
-        while load8(base + 19 + i) != 0 {
+        while load8(base + 19 + i) != 0 && i < 252 {
             store8(name + i, load8(base + 19 + i));
             i = i + 1;
         }
@@ -153,26 +160,24 @@ fn uname_machine(dst: i64) -> i64 { return uname_field(4, dst); }
 
 # 返回总内存（字节），来自 sysinfo
 fn mem_total() -> i64 {
-    let s: [112] byte = 0;
-    let r: i64 = syscall(99, &s, 0, 0, 0, 0, 0);
+    let r: i64 = syscall(99, &si_buf, 0, 0, 0, 0, 0);
     if r < 0 { return -1; }
     let v: i64 = 0;
     let i: i64 = 7;
     while i >= 0 {
-        v = v * 256 + load8(&s + 32 + i);
+        v = v * 256 + load8(&si_buf + 32 + i);
         i = i - 1;
     }
     return v;
 }
 
 fn uptime_secs() -> i64 {
-    let s: [112] byte = 0;
-    let r: i64 = syscall(99, &s, 0, 0, 0, 0, 0);
+    let r: i64 = syscall(99, &si_buf, 0, 0, 0, 0, 0);
     if r < 0 { return -1; }
     let v: i64 = 0;
     let i: i64 = 7;
     while i >= 0 {
-        v = v * 256 + load8(&s + i);
+        v = v * 256 + load8(&si_buf + i);
         i = i - 1;
     }
     return v;
@@ -209,13 +214,12 @@ fn dir_list_max(path: i64, max: i64) -> i64 {
         return -1;
     }
     let v: i64 = vec_new();
-    let name: [256] byte = 0;
     let ty: i64 = 0;
-    while dir_next(&name, &ty) == 1 {
+    while dir_next(&dl_name, &ty) == 1 {
         if max > 0 {
             if vec_len(v) >= max { break; }
         }
-        vec_push(v, str_dup(&name));
+        vec_push(v, str_dup(&dl_name));
     }
     dir_close();
     return v;
@@ -229,11 +233,10 @@ fn dir_list_type(path: i64, want: i64) -> i64 {
         return -1;
     }
     let v: i64 = vec_new();
-    let name: [256] byte = 0;
     let ty: i64 = 0;
-    while dir_next(&name, &ty) == 1 {
+    while dir_next(&dl_name, &ty) == 1 {
         if ty == want {
-            vec_push(v, str_dup(&name));
+            vec_push(v, str_dup(&dl_name));
         }
     }
     dir_close();
