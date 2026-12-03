@@ -296,6 +296,7 @@ let GCOLS: [16] i64 = 0;
 let GROWS: [16] i64 = 0;
 let SPLIT: [8] i64 = 0;
 let FOC: [8] i64 = 0;
+let WNM: [96] byte = 0;        # 每窗口 24 字节名字（4 窗口）
 let ROWS: [8] i64 = 0;
 let COLS: [8] i64 = 0;
 let DIRTY: [8] i64 = 0;
@@ -1097,6 +1098,18 @@ fn wr_full(fd: i64, buf: i64, len: i64) -> i64 {
     return put;
 }
 
+fn wname_set(w: i64, src: i64) -> i64 {
+    let dst: i64 = &WNM + w * 24;
+    let i: i64 = 0;
+    while i < 23 {
+        let c: i64 = load8(src + i);
+        store8(dst + i, c);
+        if c == 0 { i = 23; } else { i = i + 1; }
+    }
+    store8(dst + 23, 0);
+    return 0;
+}
+
 fn meta_build(m: i64) -> i64 {
     store64(m, 1296397140);
     store64(m + 8, load64(&WN));
@@ -1125,7 +1138,12 @@ fn meta_build(m: i64) -> i64 {
         store8(m + 1048 + k, load8(&WTITLE + k));
         k = k + 1;
     }
-    return 1200;
+    k = 0;
+    while k < 96 {
+        store8(m + 1264 + k, load8(&WNM + k));
+        k = k + 1;
+    }
+    return 1360;
 }
 
 fn state_save() -> i64 {
@@ -1133,7 +1151,7 @@ fn state_save() -> i64 {
     state_path(&SESSNAME, &sp);
     let fd: i64 = syscall(SN_OPEN, &sp, 577, 420, 0, 0, 0);
     if fd < 0 { return -1; }
-    let m: [1280] byte = 0;
+    let m: [1400] byte = 0;
     meta_build(&m);
     let wx0: i64 = load64(&W);
     let gq: i64 = 0;
@@ -1142,7 +1160,7 @@ fn state_save() -> i64 {
         store64(&m + 1232 + gq * 8, load64(&GROWS + (wx0 * 4 + gq) * 8));
         gq = gq + 1;
     }
-    wr_full(fd, &m, 1264);
+    wr_full(fd, &m, 1360);
     wr_full(fd, &GRID, 1048576);
     wr_full(fd, &HIST, 2097152);
     cclose(fd);
@@ -1154,9 +1172,10 @@ fn state_load() -> i64 {
     state_path(&SESSNAME, &sp);
     let fd: i64 = syscall(SN_OPEN, &sp, 0, 0, 0, 0, 0);
     if fd < 0 { return 0; }
-    let m: [1280] byte = 0;
+    let m: [1400] byte = 0;
     if rd_full(fd, &m, 1200) < 1200 { cclose(fd); return 0; }
     let more: i64 = rd_full(fd, &m + 1200, 64);
+    let more2: i64 = rd_full(fd, &m + 1264, 96);
     if load64(&m) != 1296397140 { cclose(fd); return 0; }
     let wn: i64 = load64(&m + 8);
     if wn < 1 { wn = 1; }
@@ -1198,6 +1217,13 @@ fn state_load() -> i64 {
     while k < 128 {
         store8(&WTITLE + k, load8(&m + 1048 + k));
         k = k + 1;
+    }
+    if more2 == 96 {
+        k = 0;
+        while k < 96 {
+            store8(&WNM + k, load8(&m + 1264 + k));
+            k = k + 1;
+        }
     }
     if more == 64 {
         let wx1: i64 = load64(&W);
@@ -1395,6 +1421,8 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
             store64(&PN + wn * 8, 1);
             store64(&FMT + wn * 8, 1);
             store64(&FOC + wn * 8, 0);
+            let cz2: i64 = 0;
+            while cz2 < 24 { store8(&WNM + wn * 24 + cz2, 0); cz2 = cz2 + 1; }
             store64(&ZOOM + wn * 8, 0);
             store64(&W, wn);
             spawn_pane(wn * 4, 0);
@@ -1466,6 +1494,20 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
                 set_split_size();
                 store64(&DIRTY, 1);
             }
+        }
+    } else if s_starts(&cmd, "WNM ") == 1 {
+        let wvz: i64 = atoi(&cmd + 4);
+        if wvz >= 0 && wvz < 4 {
+            let qvz: i64 = 0;
+            let spvz: i64 = 0 - 1;
+            let stvz: i64 = 0;
+            while stvz == 0 {
+                let cvz: i64 = load8(&cmd + 4 + qvz);
+                if cvz == 0 { stvz = 1; } else {
+                    if cvz == 32 { spvz = qvz; stvz = 1; } else { qvz = qvz + 1; }
+                }
+            }
+            if spvz >= 0 { wname_set(wvz, &cmd + 4 + spvz + 1); store64(&DIRTY, 1); }
         }
     } else if s_starts(&cmd, "SETSZ ") == 1 {
         let pz: i64 = &cmd + 6;
@@ -3370,6 +3412,40 @@ fn main() -> i64 {
         if TW >= 0 { wsw = TW; }
         return ctl_swap(&nmsw, wsw, pas, pbs);
     }
+    if streq(argv(1), "rename-window") == 1 || streq(argv(1), "renamew") == 1 {
+        let nmr2: [64] byte = 0;
+        strcpy(&nmr2, "0");
+        let nnr: [64] byte = 0;
+        let jrw: i64 = 2;
+        let winr: i64 = 0 - 1;
+        while jrw < argc() {
+            if streq(argv(jrw), "-t") == 1 && jrw + 1 < argc() {
+                jrw = jrw + 1;
+                parse_target(argv(jrw));
+                if load8(&TGT) != 0 { strcpy(&nmr2, &TGT); }
+                if TW >= 0 { winr = TW; }
+            } else {
+                if load8(&nnr) == 0 { strcpy(&nnr, argv(jrw)); }
+            }
+            jrw = jrw + 1;
+        }
+        if load8(&nnr) == 0 { print("mux: rename-window 需要新名字（rename-window -t tXX:W 新名）\n"); return 1; }
+        let fdr: i64 = ctl_open(&nmr2);
+        if fdr < 0 { return 1; }
+        if winr >= 0 { ctl_line(fdr, "SELW", winr); sleep_ms(200); }
+        let brw: [96] byte = 0;
+        store8(&brw, RS);
+        strcpy(&brw + 1, "WNM ");
+        cat_num(&brw, winr);
+        strcat(&brw, " ");
+        strcat(&brw, &nnr);
+        strcat(&brw, "\n");
+        cwrite(fdr, &brw, slen(&brw));
+        sleep_ms(300);
+        send_cmd(fdr, "SAVE\n");
+        sleep_ms(250);
+        return ctl_close(fdr);
+    }
     if streq(argv(1), "resize-window") == 1 || streq(argv(1), "resizew") == 1 {
         let nmw: [64] byte = 0;
         strcpy(&nmw, "0");
@@ -3456,7 +3532,10 @@ fn main() -> i64 {
             print(&nm6); print("\n"); return 1; }
         let wx: i64 = 0;
         while wx < load64(&WN) {
-            sayn(wx); print(": "); sayn(load64(&PN + wx * 8)); print(" panes ");
+            sayn(wx); print(": ");
+            let nmx: i64 = &WNM + wx * 24;
+            if load8(nmx) != 0 { print(nmx); print(" "); }
+            sayn(load64(&PN + wx * 8)); print(" panes ");
             let fwx: i64 = wx * 4 + load64(&FOC + wx * 8);
             let gcw: i64 = load64(&GCOLS + fwx * 8);
             let grw: i64 = load64(&GROWS + fwx * 8);
