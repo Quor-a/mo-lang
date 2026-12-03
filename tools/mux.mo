@@ -223,7 +223,18 @@ fn spawn_pane(slot: i64) -> i64 {
         store64(&av, &a0);
         store64(&av + 8, &a1);
         store64(&av + 16, 0);
-        syscall(SN_EXECVE, "/bin/sh", &av, 0, 0, 0, 0);
+        let e0: [32] byte = 0;
+        strcpy(&e0, "TERM=xterm-256color");
+        let e1: [80] byte = 0;
+        strcpy(&e1, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        let e2: [32] byte = 0;
+        strcpy(&e2, "HOME=/root");
+        let ea: [4] i64 = 0;
+        store64(&ea, &e0);
+        store64(&ea + 8, &e1);
+        store64(&ea + 16, &e2);
+        store64(&ea + 24, 0);
+        syscall(SN_EXECVE, "/bin/sh", &av, &ea, 0, 0, 0);
         syscall(SN_EXIT, 1, 0, 0, 0, 0, 0);
     }
     store64(&PM + slot * 8, load64(&mp));
@@ -235,8 +246,9 @@ fn spawn_pane(slot: i64) -> i64 {
 
 # ================= 屏幕模型 v4：行渲染 + 同屏分屏 =================
 # 每个 pane 一条 128 行的行缓冲（每行 512 字节定长）
-let GRID: [65536] byte = 0;   # 2 pane × 40 行 × 100 列 × 2 字节（字符 + 属性）
-let GR: [8] i64 = 0;
+let GRID: [131072] byte = 0;  # 4 屏 × 40 行 × 100 列 × 5 字节（宽 + 3×UTF8 + 属性）
+let ALT: [4] i64 = 0;         # 每 pane 当前屏：0 主 / 1 备用
+let GR: [8] i64 = 0;          # 按 slot = pane*2 + 屏
 let GC: [8] i64 = 0;
 let GATTR: [8] i64 = 0;
 let GCOLS: [8] i64 = 0;
@@ -251,21 +263,30 @@ let FRL: [8] i64 = 0;
 let IB: [512] byte = 0;
 let IBN: [8] i64 = 0;
 
-fn gcell(p: i64, r: i64, c: i64) -> i64 { return p * 32768 + (r * 100 + c) * 2; }
+fn gslot(p: i64) -> i64 { return p * 2 + load64(&ALT + p * 8); }
+
+fn gcell(p: i64, r: i64, c: i64) -> i64 { return gslot(p) * 32768 + (r * 100 + c) * 5; }
+
+fn gput_cell(p: i64, r: i64, c: i64, w: i64, b0: i64, b1: i64, b2: i64, at: i64) -> i64 {
+    let o: i64 = gcell(p, r, c);
+    store8(&GRID + o, w);
+    store8(&GRID + o + 1, b0);
+    store8(&GRID + o + 2, b1);
+    store8(&GRID + o + 3, b2);
+    store8(&GRID + o + 4, at);
+    return 0;
+}
 
 fn gput_raw(p: i64, r: i64, c: i64, ch: i64) -> i64 {
-    let o: i64 = gcell(p, r, c);
-    store8(&GRID + o, ch);
-    store8(&GRID + o + 1, load64(&GATTR + p * 8));
-    return 0;
+    let sl: i64 = gslot(p);
+    return gput_cell(p, r, c, 1, ch, 0, 0, load64(&GATTR + sl * 8));
 }
 
 fn gclear_line(p: i64, r: i64) -> i64 {
     let cols: i64 = load64(&GCOLS + p * 8);
     let c: i64 = 0;
     while c < cols {
-        store8(&GRID + gcell(p, r, c), 32);
-        store8(&GRID + gcell(p, r, c) + 1, 0);
+        gput_cell(p, r, c, 1, 32, 0, 0, 0);
         c = c + 1;
     }
     return 0;
@@ -279,8 +300,8 @@ fn gclear_all() -> i64 {
             gclear_line(p, r);
             r = r + 1;
         }
-        store64(&GR + p * 8, 0);
-        store64(&GC + p * 8, 0);
+        store64(&GR + gslot(p) * 8, 0);
+        store64(&GC + gslot(p) * 8, 0);
         p = p + 1;
     }
     return 0;
@@ -297,6 +318,9 @@ fn gscroll(p: i64) -> i64 {
             let o2: i64 = gcell(p, r + 1, c);
             store8(&GRID + o1, load8(&GRID + o2));
             store8(&GRID + o1 + 1, load8(&GRID + o2 + 1));
+            store8(&GRID + o1 + 2, load8(&GRID + o2 + 2));
+            store8(&GRID + o1 + 3, load8(&GRID + o2 + 3));
+            store8(&GRID + o1 + 4, load8(&GRID + o2 + 4));
             c = c + 1;
         }
         r = r + 1;
@@ -307,33 +331,57 @@ fn gscroll(p: i64) -> i64 {
 
 fn gnewline(p: i64) -> i64 {
     let rows: i64 = load64(&GROWS + p * 8);
-    let r: i64 = load64(&GR + p * 8) + 1;
+    let r: i64 = load64(&GR + gslot(p) * 8) + 1;
     if r >= rows {
         gscroll(p);
         r = rows - 1;
     }
     if r < 0 { r = 0; }
-    store64(&GR + p * 8, r);
+    store64(&GR + gslot(p) * 8, r);
     return 0;
 }
 
-fn gwrite(p: i64, ch: i64) -> i64 {
+fn gwrite_w(p: i64, b0: i64, b1: i64, b2: i64, w: i64) -> i64 {
     let cols: i64 = load64(&GCOLS + p * 8);
-    let r: i64 = load64(&GR + p * 8);
-    let c: i64 = load64(&GC + p * 8);
-    if c >= cols {
-        store64(&GC + p * 8, 0);
+    let r: i64 = load64(&GR + gslot(p) * 8);
+    let c: i64 = load64(&GC + gslot(p) * 8);
+    if c + w > cols {
+        store64(&GC + gslot(p) * 8, 0);
         gnewline(p);
         c = 0;
     }
     if r >= 0 && r < 40 {
-        gput_raw(p, r, c, ch);
+        let at: i64 = load64(&GATTR + gslot(p) * 8);
+        gput_cell(p, r, c, w, b0, b1, b2, at);
+        if w == 2 { gput_cell(p, r, c + 1, 0, 0, 0, 0, at); }
     }
-    store64(&GC + p * 8, c + 1);
+    store64(&GC + gslot(p) * 8, c + w);
     return 0;
 }
 
-fn csi_apply(p: i64, final: i64, ps: i64, pn: i64) -> i64 {
+fn gwrite(p: i64, ch: i64) -> i64 {
+    return gwrite_w(p, ch, 0, 0, 1);
+}
+
+fn gclear_pane(p: i64) -> i64 {
+    let r: i64 = 0;
+    while r < 40 { gclear_line(p, r); r = r + 1; }
+    return 0;
+}
+
+fn alt_switch(p: i64, on: i64) -> i64 {
+    let cur: i64 = load64(&ALT + p * 8);
+    if cur == on { return 0; }
+    store64(&ALT + p * 8, on);
+    let sl: i64 = p * 2 + on;
+    store64(&GR + sl * 8, 0);
+    store64(&GC + sl * 8, 0);
+    store64(&GATTR + sl * 8, 0);
+    if on == 1 { gclear_pane(p); }
+    return 0;
+}
+
+fn csi_apply(p: i64, final: i64, ps: i64, pn: i64, priv: i64) -> i64 {
     let a: i64 = 1;
     let b: i64 = 1;
     if pn > 0 { a = load64(ps); }
@@ -343,47 +391,47 @@ fn csi_apply(p: i64, final: i64, ps: i64, pn: i64) -> i64 {
     let rows: i64 = load64(&GROWS + p * 8);
     let cols: i64 = load64(&GCOLS + p * 8);
     if final == 72 || final == 102 {
-        store64(&GR + p * 8, a - 1);
-        store64(&GC + p * 8, b - 1);
-        if load64(&GR + p * 8) < 0 { store64(&GR + p * 8, 0); }
-        if load64(&GR + p * 8) >= rows { store64(&GR + p * 8, rows - 1); }
-        if load64(&GC + p * 8) < 0 { store64(&GC + p * 8, 0); }
-        if load64(&GC + p * 8) >= cols { store64(&GC + p * 8, cols - 1); }
+        store64(&GR + gslot(p) * 8, a - 1);
+        store64(&GC + gslot(p) * 8, b - 1);
+        if load64(&GR + gslot(p) * 8) < 0 { store64(&GR + gslot(p) * 8, 0); }
+        if load64(&GR + gslot(p) * 8) >= rows { store64(&GR + gslot(p) * 8, rows - 1); }
+        if load64(&GC + gslot(p) * 8) < 0 { store64(&GC + gslot(p) * 8, 0); }
+        if load64(&GC + gslot(p) * 8) >= cols { store64(&GC + gslot(p) * 8, cols - 1); }
     } else if final == 65 {
-        let r: i64 = load64(&GR + p * 8) - a;
+        let r: i64 = load64(&GR + gslot(p) * 8) - a;
         if r < 0 { r = 0; }
-        store64(&GR + p * 8, r);
+        store64(&GR + gslot(p) * 8, r);
     } else if final == 66 {
-        let r2: i64 = load64(&GR + p * 8) + a;
+        let r2: i64 = load64(&GR + gslot(p) * 8) + a;
         if r2 >= rows { r2 = rows - 1; }
-        store64(&GR + p * 8, r2);
+        store64(&GR + gslot(p) * 8, r2);
     } else if final == 67 {
-        let c2: i64 = load64(&GC + p * 8) + a;
+        let c2: i64 = load64(&GC + gslot(p) * 8) + a;
         if c2 >= cols { c2 = cols - 1; }
-        store64(&GC + p * 8, c2);
+        store64(&GC + gslot(p) * 8, c2);
     } else if final == 68 {
-        let c3: i64 = load64(&GC + p * 8) - a;
+        let c3: i64 = load64(&GC + gslot(p) * 8) - a;
         if c3 < 0 { c3 = 0; }
-        store64(&GC + p * 8, c3);
+        store64(&GC + gslot(p) * 8, c3);
     } else if final == 71 {
         let c4: i64 = a - 1;
         if c4 >= cols { c4 = cols - 1; }
-        store64(&GC + p * 8, c4);
+        store64(&GC + gslot(p) * 8, c4);
     } else if final == 100 {
         let r3: i64 = a - 1;
         if r3 >= rows { r3 = rows - 1; }
-        store64(&GR + p * 8, r3);
+        store64(&GR + gslot(p) * 8, r3);
     } else if final == 74 {
         let mode: i64 = 0;
         if pn > 0 { mode = load64(ps); }
         if mode == 2 || mode == 3 {
             let r4: i64 = 0;
             while r4 < 40 { gclear_line(p, r4); r4 = r4 + 1; }
-            store64(&GR + p * 8, 0);
-            store64(&GC + p * 8, 0);
+            store64(&GR + gslot(p) * 8, 0);
+            store64(&GC + gslot(p) * 8, 0);
         } else if mode == 0 {
-            let r5: i64 = load64(&GR + p * 8);
-            let c5: i64 = load64(&GC + p * 8);
+            let r5: i64 = load64(&GR + gslot(p) * 8);
+            let c5: i64 = load64(&GC + gslot(p) * 8);
             let cc: i64 = c5;
             while cc < cols {
                 store8(&GRID + gcell(p, r5, cc), 32);
@@ -396,11 +444,11 @@ fn csi_apply(p: i64, final: i64, ps: i64, pn: i64) -> i64 {
     } else if final == 75 {
         let mode2: i64 = 0;
         if pn > 0 { mode2 = load64(ps); }
-        let r6: i64 = load64(&GR + p * 8);
+        let r6: i64 = load64(&GR + gslot(p) * 8);
         if mode2 == 2 {
             gclear_line(p, r6);
         } else if mode2 == 0 {
-            let c6: i64 = load64(&GC + p * 8);
+            let c6: i64 = load64(&GC + gslot(p) * 8);
             let cc2: i64 = c6;
             while cc2 < cols {
                 store8(&GRID + gcell(p, r6, cc2), 32);
@@ -409,7 +457,7 @@ fn csi_apply(p: i64, final: i64, ps: i64, pn: i64) -> i64 {
             }
         } else if mode2 == 1 {
             let c7: i64 = 0;
-            let lim: i64 = load64(&GC + p * 8);
+            let lim: i64 = load64(&GC + gslot(p) * 8);
             while c7 <= lim {
                 if c7 < cols {
                     store8(&GRID + gcell(p, r6, c7), 32);
@@ -422,20 +470,32 @@ fn csi_apply(p: i64, final: i64, ps: i64, pn: i64) -> i64 {
         let k: i64 = 0;
         while k < pn {
             let v: i64 = load64(ps + k * 8);
-            if v == 0 { store64(&GATTR + p * 8, 0); }
-            else if v == 1 { store64(&GATTR + p * 8, load64(&GATTR + p * 8) | 1); }
-            else if v == 7 { store64(&GATTR + p * 8, load64(&GATTR + p * 8) | 2); }
-            else if v == 22 { store64(&GATTR + p * 8, load64(&GATTR + p * 8) & 14); }
-            else if v == 27 { store64(&GATTR + p * 8, load64(&GATTR + p * 8) & 13); }
+            if v == 0 { store64(&GATTR + gslot(p) * 8, 0); }
+            else if v == 1 { store64(&GATTR + gslot(p) * 8, load64(&GATTR + gslot(p) * 8) | 1); }
+            else if v == 7 { store64(&GATTR + gslot(p) * 8, load64(&GATTR + gslot(p) * 8) | 2); }
+            else if v == 22 { store64(&GATTR + gslot(p) * 8, load64(&GATTR + gslot(p) * 8) & 14); }
+            else if v == 27 { store64(&GATTR + gslot(p) * 8, load64(&GATTR + gslot(p) * 8) & 13); }
             else if v >= 30 && v <= 37 {
-                store64(&GATTR + p * 8, (load64(&GATTR + p * 8) & 3) | ((v - 30) << 2));
+                store64(&GATTR + gslot(p) * 8, (load64(&GATTR + gslot(p) * 8) & 3) | ((v - 30) << 2));
             }
             else if v >= 40 && v <= 47 {
-                store64(&GATTR + p * 8, (load64(&GATTR + p * 8) & 3) | ((v - 40) << 5));
+                store64(&GATTR + gslot(p) * 8, (load64(&GATTR + gslot(p) * 8) & 3) | ((v - 40) << 5));
             }
-            else if v == 39 { store64(&GATTR + p * 8, load64(&GATTR + p * 8) & 31); }
-            else if v == 49 { store64(&GATTR + p * 8, load64(&GATTR + p * 8) & 31); }
+            else if v == 39 { store64(&GATTR + gslot(p) * 8, load64(&GATTR + gslot(p) * 8) & 31); }
+            else if v == 49 { store64(&GATTR + gslot(p) * 8, load64(&GATTR + gslot(p) * 8) & 31); }
             k = k + 1;
+        }
+    } else if final == 104 && priv == 1 {
+        let k2: i64 = 0;
+        while k2 < pn {
+            if load64(ps + k2 * 8) == 1049 { alt_switch(p, 1); }
+            k2 = k2 + 1;
+        }
+    } else if final == 108 && priv == 1 {
+        let k3: i64 = 0;
+        while k3 < pn {
+            if load64(ps + k3 * 8) == 1049 { alt_switch(p, 0); }
+            k3 = k3 + 1;
         }
     }
     return 0;
@@ -448,6 +508,7 @@ fn csi(p: i64, src: i64, j: i64, n: i64) -> i64 {
     let k: i64 = j;
     let pos: i64 = j;
     let final: i64 = 0;
+    let priv: i64 = 0;
     while k < n {
         if final == 0 {
             let e: i64 = load8(src + k);
@@ -459,6 +520,7 @@ fn csi(p: i64, src: i64, j: i64, n: i64) -> i64 {
                 if pn < 8 { store64(&ps + pn * 8, cur); pn = pn + 1; }
                 cur = 0;
             } else if e == 63 {
+                priv = 1;
                 cur = 0;
             } else if e >= 64 {
                 if pn < 8 { store64(&ps + pn * 8, cur); pn = pn + 1; }
@@ -468,7 +530,7 @@ fn csi(p: i64, src: i64, j: i64, n: i64) -> i64 {
             k = n;
         }
     }
-    if final != 0 { csi_apply(p, final, &ps, pn); }
+    if final != 0 { csi_apply(p, final, &ps, pn, priv); }
     return pos;
 }
 
@@ -478,8 +540,8 @@ fn handle_esc(p: i64, src: i64, i: i64, n: i64) -> i64 {
     let d: i64 = load8(src + j);
     if d == 91 { return csi(p, src, j + 1, n); }
     if d == 55 {
-        store64(&GC + p * 8, 0);
-        store64(&GR + p * 8, 0);
+        store64(&GC + gslot(p) * 8, 0);
+        store64(&GR + gslot(p) * 8, 0);
         return j + 1;
     }
     if d == 56 { return j + 1; }
@@ -497,21 +559,47 @@ fn feed(p: i64, src: i64, n: i64) -> i64 {
             gnewline(p);
             i = i + 1;
         } else if c == 13 {
-            store64(&GC + p * 8, 0);
+            store64(&GC + gslot(p) * 8, 0);
             i = i + 1;
         } else if c == 8 {
-            let cu: i64 = load64(&GC + p * 8);
-            if cu > 0 { store64(&GC + p * 8, cu - 1); }
+            let cu: i64 = load64(&GC + gslot(p) * 8);
+            if cu > 0 { store64(&GC + gslot(p) * 8, cu - 1); }
             i = i + 1;
         } else if c == 9 {
-            let cu2: i64 = load64(&GC + p * 8);
+            let cu2: i64 = load64(&GC + gslot(p) * 8);
             let sp: i64 = 8 - (cu2 % 8);
             let t: i64 = 0;
             while t < sp { gwrite(p, 32); t = t + 1; }
             i = i + 1;
-        } else if c >= 32 {
+        } else if c >= 32 && c < 128 {
             gwrite(p, c);
             i = i + 1;
+        } else if c >= 192 && c < 224 {
+            if i + 1 < n {
+                let u1: i64 = load8(src + i + 1);
+                gwrite_w(p, c, u1, 0, 1);
+                i = i + 2;
+            } else {
+                i = n;
+            }
+        } else if c >= 224 && c < 240 {
+            if i + 2 < n {
+                let u2: i64 = load8(src + i + 1);
+                let u3: i64 = load8(src + i + 2);
+                let uw: i64 = 1;
+                if c >= 227 { uw = 2; }
+                gwrite_w(p, c, u2, u3, uw);
+                i = i + 3;
+            } else {
+                i = n;
+            }
+        } else if c >= 240 {
+            if i + 3 < n {
+                gwrite_w(p, c, load8(src + i + 1), load8(src + i + 2), 2);
+                i = i + 4;
+            } else {
+                i = n;
+            }
         } else {
             i = i + 1;
         }
@@ -546,7 +634,7 @@ fn gline(p: i64, r: i64, w: i64, attr: i64) -> i64 {
     let cur: i64 = attr;
     while c < w {
         let at: i64 = 0;
-        if c < cols { at = load8(&GRID + gcell(p, r, c) + 1); }
+        if c < cols { at = load8(&GRID + gcell(p, r, c) + 4); }
         if at != cur {
             fws("\x1b[0");
             if (at & 1) == 1 { fws(";1"); }
@@ -558,14 +646,28 @@ fn gline(p: i64, r: i64, w: i64, attr: i64) -> i64 {
             fws("m");
             cur = at;
         }
-        let ch: i64 = 32;
-        if c < cols { ch = load8(&GRID + gcell(p, r, c)); }
-        if ch == 0 { ch = 32; }
-        if ch < 32 { ch = 32; }
-        let one: [1] byte = 0;
-        store8(&one, ch);
-        fw(&one, 1);
-        c = c + 1;
+        let cw: i64 = 1;
+        let b0: i64 = 32;
+        let b1: i64 = 0;
+        let b2: i64 = 0;
+        if c < cols {
+            cw = load8(&GRID + gcell(p, r, c));
+            b0 = load8(&GRID + gcell(p, r, c) + 1);
+            b1 = load8(&GRID + gcell(p, r, c) + 2);
+            b2 = load8(&GRID + gcell(p, r, c) + 3);
+        }
+        if cw == 0 {
+            c = c + 1;
+        } else {
+            if b0 < 32 { b0 = 32; b1 = 0; b2 = 0; cw = 1; }
+            let ob: [4] byte = 0;
+            store8(&ob, b0);
+            let on: i64 = 1;
+            if b1 > 0 { store8(&ob + 1, b1); on = 2; }
+            if b2 > 0 { store8(&ob + 2, b2); on = 3; }
+            fw(&ob, on);
+            c = c + cw;
+        }
     }
     return 0;
 }
