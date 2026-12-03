@@ -15,6 +15,7 @@ import "archive.mo";
 var ROOT: [512] byte = 0;
 var DBP: [1024] byte = 0;
 var DBF: [16384] byte = 0;
+var CPB: [65536] byte = 0;
 var OUT: [16384] byte = 0;
 var LN: [2048] byte = 0;
 var F1: [1024] byte = 0;
@@ -201,13 +202,20 @@ var FLIST: [4096] byte = 0;
 var FOFF: i64 = 0;
 
 fn copy_file(src: i64, dst: i64) -> i64 {
-    let n: i64 = read_file(src, &DBF, 16383);
-    if n < 0 { return 0 - 1; }
+    let sfd: i64 = fopen(src, 0, 0);
+    if sfd < 0 { return 0 - 1; }
     let fd: i64 = fopen(dst, 577, 493);
-    if fd < 0 { return 0 - 2; }
-    fwrite(fd, &DBF, n);
+    if fd < 0 { fclose(sfd); return 0 - 2; }
+    let total: i64 = 0;
+    while 1 {
+        let n: i64 = fread(sfd, &CPB, 65536);
+        if n <= 0 { break; }
+        fwrite(fd, &CPB, n);
+        total = total + n;
+    }
+    fclose(sfd);
     fclose(fd);
-    return n;
+    return total;
 }
 
 fn rm_tree(p: i64) -> i64 {
@@ -352,6 +360,55 @@ fn db_add_line(name: i64, ver: i64, files: i64) -> i64 {
     return 0;
 }
 
+fn s_prefix(s: i64, pre: i64) -> i64 {
+    let i: i64 = 0;
+    while load8(pre + i) != 0 {
+        if load8(s + i) != load8(pre + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn is_mpk(nm: i64) -> i64 {
+    let l: i64 = 0;
+    while load8(nm + l) != 0 { l = l + 1; }
+    if l < 5 { return 0; }
+    if load8(nm + l - 4) != 46 { return 0; }
+    if load8(nm + l - 3) != 109 { return 0; }
+    if load8(nm + l - 2) != 112 { return 0; }
+    if load8(nm + l - 1) != 107 { return 0; }
+    return 1;
+}
+
+fn repo_find(prefix: i64, out: i64) -> i64 {
+    let rd: [1024] byte = 0;
+    pj3(&rd, &ROOT, "/usr/lib/motoko/repo", "");
+    if dir_open(&rd) < 0 { return 0; }
+    let nn: [128] byte = 0;
+    let hit: i64 = 0;
+    while dir_next(&nn, 0) == 1 {
+        if s_prefix(&nn, prefix) == 1 && is_mpk(&nn) == 1 {
+            pj3(out, &rd, "/", &nn);
+            hit = 1;
+        }
+    }
+    dir_close();
+    return hit;
+}
+
+fn cmd_available() -> i64 {
+    let rd: [1024] byte = 0;
+    pj3(&rd, &ROOT, "/usr/lib/motoko/repo", "");
+    if dir_open(&rd) < 0 { print("仓库为空\n"); return 0; }
+    let nn: [128] byte = 0;
+    print("可用包：\n");
+    while dir_next(&nn, 0) == 1 {
+        if is_mpk(&nn) == 1 { print("  "); print(&nn); print_nl(); }
+    }
+    dir_close();
+    return 0;
+}
+
 fn cmd_install(spec: i64) -> i64 {
     # 相对路径先解析成绝对（后面要 chdir）
     let abs: [1024] byte = 0;
@@ -362,7 +419,24 @@ fn cmd_install(spec: i64) -> i64 {
         if syscall(79, &cw, 1023, 0, 0, 0, 0) <= 0 { print("getcwd 失败\n"); return 1; }
         pj3(&abs, &cw, "/", spec);
     }
-    if fs_file_exists(&abs) == 0 { print("找不到包："); print(&abs); print_nl(); return 1; }
+    if fs_file_exists(&abs) == 0 {
+        let pre: [256] byte = 0;
+        let ok: i64 = 0;
+        if load8(spec) != 47 {
+            let l: i64 = 0;
+            while load8(spec + l) != 0 { l = l + 1; }
+            let i: i64 = 0;
+            while i < l { store8(&pre + i, load8(spec + i)); i = i + 1; }
+            store8(&pre + l, 45);
+            store8(&pre + l + 1, 0);
+            ok = repo_find(&pre, &abs);
+        }
+        if ok == 0 {
+            print("仓库里没有这个包："); print(spec); print_nl();
+            print("提示：motoko pkg available\n");
+            return 1;
+        }
+    }
 
     let w: [1024] byte = 0;
     pj3(&w, &ROOT, "/tmp/mpkw", "");
@@ -425,7 +499,7 @@ fn cmd_install(spec: i64) -> i64 {
 
 
 fn usage() -> i64 {
-    print("用法：motoko-pkg list | motoko-pkg remove <名字>  [--root R]\n");
+    print("用法：motoko-pkg install <包名|文件> | list | available | remove <名字>  [--root R]\n");
     return 0;
 }
 
@@ -441,6 +515,7 @@ fn main() -> i64 {
         return cmd_install(argv(2));
     }
     if strcmp(argv(1), "list") == 0 { return cmd_list(); }
+    if strcmp(argv(1), "available") == 0 { return cmd_available(); }
     if strcmp(argv(1), "remove") == 0 {
         if argc() < 3 { return usage(); }
         return cmd_remove(argv(2));
