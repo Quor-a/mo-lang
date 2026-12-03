@@ -45,6 +45,7 @@ var TIOCSPTLCK: i64 = 1074025521;
 var TIOCGPTN: i64 = 2147767344;
 var TIOCSCTTY: i64 = 21518;
 var TIOCGWINSZ: i64 = 21523;
+var TIOCSWINSZ: i64 = 21524;
 
 var AF_UNIX: i64 = 1;
 var SOCK_STREAM: i64 = 1;
@@ -56,7 +57,7 @@ var GB2: [512] byte = 0;
 var PM: [16] i64 = 0;
 var PP: [16] i64 = 0;
 var PL: [16] i64 = 0;
-var PBS: [32768] byte = 0;
+var PBS: [131072] byte = 0;
 var PCN: [8] i64 = 0;
 var PAC: [8] i64 = 0;
 var SESSNAME: [64] byte = 0;
@@ -234,13 +235,13 @@ fn spawn_pane(slot: i64) -> i64 {
 
 fn buf_append(slot: i64, src: i64, n: i64) -> i64 {
     let l: i64 = load64(&PL + slot * 8);
-    if l + n > 2048 {
-        l = 1024;
+    if l + n > 8192 {
+        l = 4096;
         let i: i64 = 0;
-        while i < l { store8(&PBS + slot * 2048 + i, load8(&PBS + slot * 2048 + 1024 + i)); i = i + 1; }
+        while i < l { store8(&PBS + slot * 8192 + i, load8(&PBS + slot * 8192 + 4096 + i)); i = i + 1; }
     }
     let i: i64 = 0;
-    while i < n { store8(&PBS + slot * 2048 + l + i, load8(src + i)); i = i + 1; }
+    while i < n { store8(&PBS + slot * 8192 + l + i, load8(src + i)); i = i + 1; }
     store64(&PL + slot * 8, l + n);
     return 0;
 }
@@ -269,7 +270,39 @@ fn emit_clr(fd: i64) -> i64 {
 
 fn replay_pane(fd: i64, slot: i64) -> i64 {
     let l: i64 = load64(&PL + slot * 8);
-    if l > 0 { cwrite(fd, &PBS + slot * 2048, l); }
+    if l > 0 { cwrite(fd, &PBS + slot * 8192, l); }
+    return 0;
+}
+
+# 把窗口尺寸同步给所有 pane（vim/top 依赖它）
+fn set_all_size(rows: i64, cols: i64) -> i64 {
+    let ws: [4] i64 = 0;
+    store8(&ws, rows); store8(&ws + 1, 0);
+    store8(&ws + 2, cols); store8(&ws + 3, 0);
+    let i: i64 = 0;
+    while i < load64(&PCN) {
+        syscall(SN_IOCTL, load64(&PM + i * 8), TIOCSWINSZ, &ws, 0, 0, 0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# 回看：把缓冲按 2KB 切片发出去
+fn send_chunk(fd: i64, slot: i64, k: i64) -> i64 {
+    let l: i64 = load64(&PL + slot * 8);
+    let start: i64 = l - (k + 1) * 2048;
+    if start < 0 { start = 0; }
+    let n: i64 = l - start;
+    if n > 2048 { n = 2048; }
+    let b: [48] byte = 0;
+    store8(&b, RS);
+    strcpy(&b + 1, "CHUNK ");
+    cat_num(&b, start);
+    strcat(&b, " ");
+    cat_num(&b, n);
+    strcat(&b, "\n");
+    cwrite(fd, &b, slen(&b));
+    if n > 0 { cwrite(fd, &PBS + slot * 8192 + start, n); }
     return 0;
 }
 
@@ -311,6 +344,14 @@ fn serve(c: i64) -> i64 {
                         store64(&PCN, load64(&PCN) + 1);
                         emit_clr(c);
                     }
+                } else if s_starts(&cmd, "RES ") == 1 {
+                    let fr: [16] byte = 0;
+                    let fc: [16] byte = 0;
+                    tok(&cmd + 4, 0, &fr);
+                    tok(&cmd + 4, 1, &fc);
+                    set_all_size(atoi(&fr), atoi(&fc));
+                } else if s_starts(&cmd, "PAGE ") == 1 {
+                    send_chunk(c, load64(&PAC), atoi(&cmd + 5));
                 } else if streq(&cmd, "CLOSE") == 1 {
                     let a: i64 = load64(&PAC);
                     if load64(&PCN) > 1 {
@@ -360,6 +401,8 @@ fn term_restore(fd: i64, save: i64) -> i64 {
 var WIN_ACT: [8] i64 = 0;
 var WIN_CNT: [8] i64 = 0;
 var WIN_NAME: [64] byte = 0;
+var PEND: [8] i64 = 0;      # 紧跟在 CHUNK 控制行后的二进制字节数
+var PGNO: [8] i64 = 0;      # 回看页号
 
 fn draw_status() -> i64 {
     let ws: [8] i64 = 0;
@@ -397,6 +440,16 @@ fn handle_ctrl(fd: i64, ch: i64) -> i64 {
         store8(&b, RS); strcpy(&b + 1, "SW "); cat_num(&b, pv); strcat(&b, "\n");
         cwrite(fd, &b, slen(&b));
     }
+    if ch == 91 {
+        store64(&PGNO, load64(&PGNO) + 1);
+        store8(&b, RS); strcpy(&b + 1, "PAGE "); cat_num(&b, load64(&PGNO)); strcat(&b, "\n");
+        cwrite(fd, &b, slen(&b));
+    }
+    if ch == 93 {
+        if load64(&PGNO) > 0 { store64(&PGNO, load64(&PGNO) - 1); }
+        store8(&b, RS); strcpy(&b + 1, "PAGE "); cat_num(&b, load64(&PGNO)); strcat(&b, "\n");
+        cwrite(fd, &b, slen(&b));
+    }
     return 0;
 }
 
@@ -411,12 +464,38 @@ fn cmd_attach(name: i64) -> i64 {
     set_nonblock(0);
     set_nonblock(fd);
     let prefix: i64 = 0;
+    let lastsz: i64 = 0;
     while 1 {
+        # 尺寸变化就同步给 pane
+        let ws: [8] i64 = 0;
+        syscall(SN_IOCTL, 1, TIOCGWINSZ, &ws, 0, 0, 0);
+        let rr: i64 = load8(&ws) + (load8(&ws + 1) << 8);
+        let cc: i64 = load8(&ws + 2) + (load8(&ws + 3) << 8);
+        if rr == 0 { rr = 24; }
+        if cc == 0 { cc = 80; }
+        let sig: i64 = rr * 1000 + cc;
+        if sig != lastsz {
+            lastsz = sig;
+            let b: [32] byte = 0;
+            store8(&b, RS);
+            strcpy(&b + 1, "RES ");
+            cat_num(&b, rr);
+            strcat(&b, " ");
+            cat_num(&b, cc);
+            strcat(&b, "\n");
+            cwrite(fd, &b, slen(&b));
+        }
         let n: i64 = cread(fd, &GB, 4096);
         if n > 0 {
             let i: i64 = 0;
             while i < n {
-                if load8(&GB + i) == RS {
+                if load64(&PEND) > 0 {
+                    let one: [1] byte = 0;
+                    store8(&one, load8(&GB + i));
+                    cwrite(1, &one, 1);
+                    store64(&PEND, load64(&PEND) - 1);
+                    i = i + 1;
+                } else if load8(&GB + i) == RS {
                     let j: i64 = i + 1;
                     while j < n && load8(&GB + j) != 10 { j = j + 1; }
                     let cmd: [64] byte = 0;
@@ -434,6 +513,12 @@ fn cmd_attach(name: i64) -> i64 {
                         store64(&WIN_CNT, atoi(&f2));
                         strcpy(&WIN_NAME, &f3);
                         draw_status();
+                    } else if s_starts(&cmd, "CHUNK ") == 1 {
+                        let f: [16] byte = 0;
+                        let f2: [16] byte = 0;
+                        tok(&cmd + 6, 0, &f);
+                        tok(&cmd + 6, 1, &f2);
+                        store64(&PEND, atoi(&f2));
                     } else if streq(&cmd, "CLR") == 1 {
                         cwrite(1, "\x1b[2J\x1b[H", 7);
                     }
