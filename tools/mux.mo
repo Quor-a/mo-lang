@@ -1424,6 +1424,53 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
             set_split_size();
             store64(&DIRTY, 1);
         }
+    } else if s_starts(&cmd, "SELW ") == 1 {
+        let v: i64 = atoi(&cmd + 5);
+        let wn9: i64 = load64(&WN);
+        if v >= 0 {
+            if v < wn9 {
+                store64(&W, v);
+                set_split_size();
+                store64(&DIRTY, 1);
+            }
+        }
+    } else if s_starts(&cmd, "SELP ") == 1 {
+        let v: i64 = atoi(&cmd + 5);
+        if v >= 0 {
+            if v < load64(&PN + ww * 8) {
+                store64(&FOC + ww * 8, v);
+                store64(&DIRTY, 1);
+            }
+        }
+    } else if s_starts(&cmd, "KILLW ") == 1 {
+        let v: i64 = atoi(&cmd + 6);
+        let wn6: i64 = load64(&WN);
+        if wn6 > 1 {
+            if v >= 0 {
+                if v < wn6 {
+                    let np6: i64 = load64(&PN + v * 8);
+                    let pp6: i64 = 0;
+                    while pp6 < np6 {
+                        let mm6: i64 = load64(&PM + (v * 4 + pp6) * 8);
+                        if mm6 > 0 { cclose(mm6); }
+                        store64(&PM + (v * 4 + pp6) * 8, 0);
+                        pp6 = pp6 + 1;
+                    }
+                    let iw6: i64 = v;
+                    while iw6 < wn6 - 1 {
+                        wcopy(iw6 + 1, iw6);
+                        iw6 = iw6 + 1;
+                    }
+                    store64(&PN + (wn6 - 1) * 8, 0);
+                    store64(&WN, wn6 - 1);
+                    let cw6: i64 = load64(&W);
+                    if cw6 > v { store64(&W, cw6 - 1); }
+                    if load64(&W) > wn6 - 2 { store64(&W, wn6 - 2); }
+                    set_split_size();
+                    store64(&DIRTY, 1);
+                }
+            }
+        }
     } else if s_starts(&cmd, "SCROLL ") == 1 {
         let v: i64 = atoi(&cmd + 7);
         let p: i64 = p0 + load64(&FOC + ww * 8);
@@ -2270,6 +2317,10 @@ fn cmd_new(name: i64) -> i64 {
         store64(&ZOOM + 16, 0);
         store64(&ZOOM + 24, 0);
     }
+    # 内存已就绪（无论 state 存在与否），打上 LOADED 标记：
+    # 否则 serve() 每接一个新连接都会执行 "LOADED==0 → 重置 WN/PN/FOC"，
+    # 表现就是 new-window/split 之后再跑一条命令，窗口/分屏全被打回 1。
+    store64(&LOADED, 1);
     let wk: i64 = 0;
     while wk < load64(&WN) {
         let pk: i64 = 0;
@@ -2602,6 +2653,103 @@ fn cmd_capture(name: i64, only: i64, back: i64) -> i64 {
     return 0;
 }
 
+var CTL_TMP: i64 = 0;
+var TGT: [64] byte = 0;
+var TW: i64 = -1;
+var TP: i64 = -1;
+
+# "-t sess:W" / "-t sess:W.P" / "-t sess" → TGT 会话名、TW 窗口、TP pane
+fn parse_target(t: i64) -> i64 {
+    let i: i64 = 0;
+    let q: i64 = 0;
+    TW = 0 - 1;
+    TP = 0 - 1;
+    while load8(t + i) != 0 {
+        let c: i64 = load8(t + i);
+        if c == 58 {
+            let v: i64 = 0;
+            i = i + 1;
+            while load8(t + i) >= 48 && load8(t + i) <= 57 {
+                v = v * 10 + load8(t + i) - 48;
+                i = i + 1;
+            }
+            TW = v;
+            if load8(t + i) == 46 {
+                let p: i64 = 0;
+                i = i + 1;
+                while load8(t + i) >= 48 && load8(t + i) <= 57 {
+                    p = p * 10 + load8(t + i) - 48;
+                    i = i + 1;
+                }
+                TP = p;
+            }
+        } else {
+            if q < 60 { store8(&TGT + q, c); q = q + 1; }
+            i = i + 1;
+        }
+    }
+    store8(&TGT + q, 0);
+    return 0;
+}
+
+fn ctl_open(name: i64) -> i64 {
+    # 只连常驻 server，绝不另起临时 server：
+    # 两个 server 各持一份内存 → 周期 SAVE 互相覆盖（就是"split 后 panes 又变回 1"的原因）。
+    CTL_TMP = 0;
+    let sp: [128] byte = 0;
+    mux_path(name, &sp);
+    let fd: i64 = unix_socket();
+    if fd < 0 { return 0 - 1; }
+    if un_connect(fd, &sp) < 0 {
+        print("mux: 会话 ");
+        print(name);
+        print(" 的 server 不在（先 mux new-session -d -s ");
+        print(name);
+        print(" 或 mux serve ");
+        print(name);
+        print("）\n");
+        cclose(fd);
+        return 0 - 1;
+    }
+    return fd;
+}
+
+fn ctl_close(fd: i64) -> i64 {
+    # 命令已进 server 内存；催一次落盘（state 3MB，给足时间），不 QUIT（server 是常驻的）
+    send_cmd(fd, "SAVE\n");
+    sleep_ms(900);
+    cclose(fd);
+    return 0;
+}
+
+fn ctl_line(fd: i64, req: i64, arg: i64) -> i64 {
+    let b: [64] byte = 0;
+    store8(&b, RS);
+    strcpy(&b + 1, req);
+    if arg >= 0 { strcat(&b, " "); cat_num(&b, arg); }
+    strcat(&b, "\n");
+    cwrite(fd, &b, slen(&b));
+    return 0;
+}
+
+fn ctl(name: i64, req: i64, arg: i64) -> i64 {
+    let fd: i64 = ctl_open(name);
+    if fd < 0 { return 1; }
+    ctl_line(fd, req, arg);
+    sleep_ms(400);
+    return ctl_close(fd);
+}
+
+fn ctl2(name: i64, r1: i64, a1: i64, r2: i64, a2: i64) -> i64 {
+    let fd: i64 = ctl_open(name);
+    if fd < 0 { return 1; }
+    ctl_line(fd, r1, a1);
+    sleep_ms(250);
+    ctl_line(fd, r2, a2);
+    sleep_ms(400);
+    return ctl_close(fd);
+}
+
 fn headless_start(name: i64) -> i64 {
     let sp: [128] byte = 0;
     mux_path(name, &sp);
@@ -2741,6 +2889,7 @@ fn cmd_exists(name: i64) -> i64 {
 
 fn usage() -> i64 {
     print("用法：mux new <名> | attach <名> | ls | kill <名> | run | capture <名> [-p N] | send <名> <字串> | sh <名> <命令>\n");
+    print("窗口/面板：new-window -t s: | select-window -t s:N | kill-window -t s:N | select-pane -t s:N.P\n");
     print("tmux 兼容：new-session -d -s <名> | send-keys -t <名> <key..> | capture-pane -p -t <名> | list-sessions | has-session -t <名> | kill-session -t <名>\n");
     return 1;
 }
@@ -2902,6 +3051,85 @@ fn main() -> i64 {
             j5 = j5 + 1;
         }
         return cmd_kill(&nm5);
+    }
+    if streq(argv(1), "split-window") == 1 {
+        let nmsp: [64] byte = 0;
+        strcpy(&nmsp, "0");
+        let hv: i64 = 0;
+        let jsp: i64 = 2;
+        while jsp < argc() {
+            if streq(argv(jsp), "-t") == 1 && jsp + 1 < argc() {
+                jsp = jsp + 1;
+                parse_target(argv(jsp));
+                if load8(&TGT) != 0 { strcpy(&nmsp, &TGT); }
+            } else if streq(argv(jsp), "-h") == 1 { hv = 1; }
+            else if streq(argv(jsp), "-v") == 1 { hv = 0; }
+            jsp = jsp + 1;
+        }
+        if TW >= 0 { return ctl2(&nmsp, "SELW", TW, "SPLIT", hv); }
+        return ctl(&nmsp, "SPLIT", hv);
+    }
+    if streq(argv(1), "new-window") == 1 {
+        let nmw: [64] byte = 0;
+        strcpy(&nmw, "0");
+        let jw: i64 = 2;
+        while jw < argc() {
+            if streq(argv(jw), "-t") == 1 && jw + 1 < argc() {
+                jw = jw + 1;
+                parse_target(argv(jw));
+                if load8(&TGT) != 0 { strcpy(&nmw, &TGT); }
+            }
+            jw = jw + 1;
+        }
+        return ctl(&nmw, "WNEW", -1);
+    }
+    if streq(argv(1), "select-window") == 1 {
+        let nms: [64] byte = 0;
+        strcpy(&nms, "0");
+        let js: i64 = 2;
+        while js < argc() {
+            if streq(argv(js), "-t") == 1 && js + 1 < argc() {
+                js = js + 1;
+                parse_target(argv(js));
+                if load8(&TGT) != 0 { strcpy(&nms, &TGT); }
+                if TW < 0 { TW = 0; }
+            }
+            js = js + 1;
+        }
+        if TW < 0 { return usage(); }
+        return ctl(&nms, "SELW", TW);
+    }
+    if streq(argv(1), "kill-window") == 1 {
+        let nmk: [64] byte = 0;
+        strcpy(&nmk, "0");
+        let jk: i64 = 2;
+        while jk < argc() {
+            if streq(argv(jk), "-t") == 1 && jk + 1 < argc() {
+                jk = jk + 1;
+                parse_target(argv(jk));
+                if load8(&TGT) != 0 { strcpy(&nmk, &TGT); }
+                if TW < 0 { TW = 0; }
+            }
+            jk = jk + 1;
+        }
+        if TW < 0 { return usage(); }
+        return ctl(&nmk, "KILLW", TW);
+    }
+    if streq(argv(1), "select-pane") == 1 {
+        let nmp: [64] byte = 0;
+        strcpy(&nmp, "0");
+        let jp: i64 = 2;
+        while jp < argc() {
+            if streq(argv(jp), "-t") == 1 && jp + 1 < argc() {
+                jp = jp + 1;
+                parse_target(argv(jp));
+                if load8(&TGT) != 0 { strcpy(&nmp, &TGT); }
+            }
+            jp = jp + 1;
+        }
+        if TP < 0 { TP = 0; }
+        if TW >= 0 { return ctl2(&nmp, "SELW", TW, "SELP", TP); }
+        return ctl(&nmp, "SELP", TP);
     }
     if streq(argv(1), "list-windows") == 1 {
         let nm6: [64] byte = 0;
