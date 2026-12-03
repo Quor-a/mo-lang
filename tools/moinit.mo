@@ -45,6 +45,13 @@ var SAFTL: [16] i64 = 0;     # 依赖串长度（0=无依赖）
 var SBN: [16] i64 = 0;       # 程序 basename 在 ARGB 的偏移
 var SBNL: [16] i64 = 0;      # basename 长度
 var SGO: [16] i64 = 0;       # 本轮是否已启动（依赖排序用）
+var OLDARG: [4096] byte = 0;  # reload 快照：旧 argv0 串
+var OLDOFF: [16] i64 = 0;     # 旧 argv 在 OLDARG 的偏移
+var OLDLEN: [16] i64 = 0;     # 旧 argv 总长度（含结束 0）
+var OSPID: [16] i64 = 0;      # 旧 pid
+var OSGEN: [16] i64 = 0;      # 旧 gen
+var OSRC: [16] i64 = 0;       # 旧重启计数
+var OUSED: [16] i64 = 0;      # 旧服务已被新表认领
 var RELOAD: i64 = 0;         # SIGHUP 置位
 var STOP: i64 = 0;           # SIGTERM/SIGINT 置位
 var CFP: i64 = 0;            # 当前服务表路径
@@ -714,23 +721,147 @@ fn stop_all() -> i64 {
     return 0;
 }
 
-fn reload_all() -> i64 {
-    print("[init] SIGHUP：冷重载（全停 → 重新读表 → 全起）\n");
-    stop_all();
-    let n: i64 = load_all();
+fn argv_bytes(slot: i64) -> i64 {
+    # 该服务 argv 在 ARGB 里是连续的 [argv0 .. 最后一个参数串]，返回总字节数（含末尾 0）
+    let p: i64 = SOFF[slot];
+    let np: i64 = 0;
+    let st: i64 = 0;
+    while st == 0 {
+        if np >= 8 { st = 1; } else {
+            if load64(&APB + slot * 64 + np * 8) == 0 { st = 1; } else { np = np + 1; }
+        }
+    }
+    if np == 0 { return 0; }
+    let lastp: i64 = load64(&APB + slot * 64 + (np - 1) * 8);
+    let lastl: i64 = 0;
+    while load8(lastp + lastl) != 0 { lastl = lastl + 1; }
+    return lastp + lastl + 1 - p;
+}
+
+fn mem_eq(a: i64, b: i64, len: i64) -> i64 {
     let i: i64 = 0;
-    while i < 16 {
-        SACT[i] = 0;
-        SGEN[i] = 0;
-        SRC[i] = 0;
-        SPID[i] = 0;
+    while i < len {
+        if load8(a + i) != load8(b + i) { return 0; }
         i = i + 1;
     }
-    i = 0;
-    while i < n {
-        SACT[i] = 1;
-        svc_start(i);
+    return 1;
+}
+
+fn cstr_eq(a: i64, b: i64) -> i64 {
+    let i: i64 = 0;
+    while 1 {
+        let c: i64 = load8(a + i);
+        let d: i64 = load8(b + i);
+        if c != d { return 0; }
+        if c == 0 { return 1; }
         i = i + 1;
+    }
+    return 0;
+}
+
+fn reload_all() -> i64 {
+    print("[init] SIGHUP：增量重载（命令没变的服务继续跑，不打断）\n");
+    # 1) 快照旧表（argv0 + pid/gen/重启计数）
+    let osz: i64 = 0;
+    let i: i64 = 0;
+    while i < SN {
+        OSPID[i] = SPID[i];
+        OSGEN[i] = SGEN[i];
+        OSRC[i] = SRC[i];
+        OUSED[i] = 0;
+        OLDOFF[i] = osz;
+        let p: i64 = SOFF[i];
+        let al: i64 = argv_bytes(i);
+        OLDLEN[i] = al;
+        let q: i64 = 0;
+        while q < al {
+            store8(&OLDARG + osz, load8(p + q));
+            osz = osz + 1;
+            q = q + 1;
+        }
+        i = i + 1;
+    }
+    let oldN: i64 = SN;
+    # 2) 读新表
+    let n: i64 = load_all();
+    i = 0;
+    while i < 16 {
+        SPID[i] = 0; SGEN[i] = 0; SRC[i] = 0; SACT[i] = 0; SGO[i] = 0;
+        i = i + 1;
+    }
+    # 3) 新服务挨个认领同命令的旧服务（保留进程与 gen，不重启）
+    let i2: i64 = 0;
+    while i2 < n {
+        let j2: i64 = 0;
+        let hit: i64 = 0 - 1;
+        let stop2: i64 = 0;
+        while stop2 == 0 {
+            if j2 >= oldN { stop2 = 1; } else {
+                if OUSED[j2] == 0 {
+                    if OLDLEN[j2] == argv_bytes(i2) {
+                        if mem_eq(&OLDARG + OLDOFF[j2], SOFF[i2], OLDLEN[j2]) == 1 { hit = j2; stop2 = 1; } else { j2 = j2 + 1; }
+                    } else { j2 = j2 + 1; }
+                }
+                else { j2 = j2 + 1; }
+            }
+        }
+        if hit >= 0 {
+            OUSED[hit] = 1;
+            SPID[i2] = OSPID[hit];
+            SGEN[i2] = OSGEN[hit];
+            SRC[i2] = OSRC[hit];
+            SACT[i2] = 1;
+            SGO[i2] = 1;
+            print("[init] 保留 ");
+            print(SOFF[i2]);
+            print(" pid=");
+            print_i64(SPID[i2]);
+            print_nl();
+        }
+        i2 = i2 + 1;
+    }
+    # 4) 新表里没有的旧服务：停
+    let j3: i64 = 0;
+    while j3 < oldN {
+        if OUSED[j3] == 0 {
+            if OSPID[j3] > 0 {
+                print("[init] 停止 ");
+                print(" pid=");
+                print_i64(OSPID[j3]);
+                print_nl();
+                syscall(62, OSPID[j3], 15, 0, 0, 0, 0);
+            }
+        }
+        j3 = j3 + 1;
+    }
+    # 5) 新增/变化的按依赖多轮启动
+    let dn: i64 = 0;
+    let c0: i64 = 0;
+    while c0 < n {
+        if SGO[c0] == 1 { dn = dn + 1; SACT[c0] = 1; }
+        c0 = c0 + 1;
+    }
+    while dn < n {
+        let prog: i64 = 0;
+        let ix: i64 = 0;
+        while ix < n {
+            if SGO[ix] == 0 {
+                if deps_ok(ix) == 1 {
+                    SACT[ix] = 1;
+                    let pk: i64 = svc_start(ix);
+                    print("[init] 启动 ");
+                    print(SOFF[ix]);
+                    print(" pid=");
+                    print_i64(pk);
+                    print_nl();
+                    SGO[ix] = 1;
+                    dn = dn + 1;
+                    prog = 1;
+                }
+            }
+            ix = ix + 1;
+        }
+        if prog == 0 { dn = n; }
     }
     write_state();
     return 0;
