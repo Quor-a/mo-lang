@@ -252,6 +252,9 @@ let HIST: [262144] byte = 0;  # 2 pane × 200 行 × 100 列 × 5 字节 滚动�
 let HW: [8] i64 = 0;          # 历史写指针
 let HC: [8] i64 = 0;          # 历史行数
 let VIEW: [8] i64 = 0;        # 回看偏移（0=实时）
+let ST: [4] i64 = 0;          # 滚动区上边界（0-based）
+let SB: [4] i64 = 0;          # 滚动区下边界
+let ZOOM: [8] i64 = 0;        # 焦点 pane 临时全屏
 let GR: [8] i64 = 0;          # 按 slot = pane*2 + 屏
 let GC: [8] i64 = 0;
 let GATTR: [8] i64 = 0;
@@ -341,12 +344,12 @@ fn hist_push(p: i64, r: i64) -> i64 {
     return 0;
 }
 
-fn gscroll(p: i64) -> i64 {
-    let rows: i64 = load64(&GROWS + p * 8);
+fn gscroll_region(p: i64, st: i64, sb: i64) -> i64 {
     let cols: i64 = load64(&GCOLS + p * 8);
-    if load64(&ALT + p * 8) == 0 { hist_push(p, 0); }
-    let r: i64 = 0;
-    while r < rows - 1 {
+    if st < 0 { st = 0; }
+    if st == 0 && load64(&ALT + p * 8) == 0 { hist_push(p, 0); }
+    let r: i64 = st;
+    while r < sb {
         let c: i64 = 0;
         while c < cols {
             let o1: i64 = gcell(p, r, c);
@@ -360,16 +363,20 @@ fn gscroll(p: i64) -> i64 {
         }
         r = r + 1;
     }
-    gclear_line(p, rows - 1);
+    gclear_line(p, sb);
     return 0;
 }
 
+fn gscroll(p: i64) -> i64 {
+    return gscroll_region(p, load64(&ST + p * 8), load64(&SB + p * 8));
+}
+
 fn gnewline(p: i64) -> i64 {
-    let rows: i64 = load64(&GROWS + p * 8);
+    let sb: i64 = load64(&SB + p * 8);
     let r: i64 = load64(&GR + gslot(p) * 8) + 1;
-    if r >= rows {
+    if r > sb {
         gscroll(p);
-        r = rows - 1;
+        r = sb;
     }
     if r < 0 { r = 0; }
     store64(&GR + gslot(p) * 8, r);
@@ -520,16 +527,31 @@ fn csi_apply(p: i64, final: i64, ps: i64, pn: i64, priv: i64) -> i64 {
             else if v == 49 { store64(&GATTR + gslot(p) * 8, load64(&GATTR + gslot(p) * 8) & 31); }
             k = k + 1;
         }
+    } else if final == 114 && priv == 0 {
+        let top: i64 = 1;
+        let bot: i64 = rows;
+        if pn > 0 { top = load64(ps); }
+        if pn > 1 { bot = load64(ps + 8); }
+        if top < 1 { top = 1; }
+        if bot > rows { bot = rows; }
+        if top < bot {
+            store64(&ST + p * 8, top - 1);
+            store64(&SB + p * 8, bot - 1);
+            store64(&GR + gslot(p) * 8, 0);
+            store64(&GC + gslot(p) * 8, 0);
+        }
     } else if final == 104 && priv == 1 {
         let k2: i64 = 0;
         while k2 < pn {
-            if load64(ps + k2 * 8) == 1049 { alt_switch(p, 1); }
+            let v1: i64 = load64(ps + k2 * 8);
+            if v1 == 1049 || v1 == 47 || v1 == 1047 { alt_switch(p, 1); }
             k2 = k2 + 1;
         }
     } else if final == 108 && priv == 1 {
         let k3: i64 = 0;
         while k3 < pn {
-            if load64(ps + k3 * 8) == 1049 { alt_switch(p, 0); }
+            let v2: i64 = load64(ps + k3 * 8);
+            if v2 == 1049 || v2 == 47 || v2 == 1047 { alt_switch(p, 0); }
             k3 = k3 + 1;
         }
     }
@@ -767,7 +789,9 @@ fn render(c: i64) -> i64 {
     let fr: i64 = 0;
     while fr < rows - 1 {
         fws("\x1b["); fwn(fr + 1); fws(";1H\x1b[0m");
-        if sp == 0 {
+        if load64(&ZOOM) == 1 {
+            gvline(load64(&FOC), fr, cols, 0);
+        } else if sp == 0 {
             gvline(0, fr, cols, 0);
         } else if sp == 1 {
             gvline(0, fr, load64(&GCOLS), 0);
@@ -789,6 +813,7 @@ fn render(c: i64) -> i64 {
     fws("\x1b["); fwn(rows); fws(";1H\x1b[7m mux "); fws(&SESSNAME);
     if sp == 0 { fws(" | split off"); } else if sp == 1 { fws(" | split v"); } else { fws(" | split h"); }
     fws(" | focus "); fwn(load64(&FOC) + 1);
+    if load64(&ZOOM) == 1 { fws(" | zoom"); }
     if load64(&VIEW + load64(&FOC) * 8) > 0 { fws(" | view "); fwn(load64(&VIEW + load64(&FOC) * 8)); }
     fws(" | ^b % \" o d \x1b[0m\x1b[K");
     # 光标落到焦点 pane
@@ -817,6 +842,17 @@ fn set_split_size() -> i64 {
     let rows: i64 = load64(&ROWS);
     let cols: i64 = load64(&COLS);
     let sp: i64 = load64(&SPLIT);
+    if load64(&ZOOM) == 1 {
+        let z: i64 = load64(&FOC);
+        store64(&GCOLS + z * 8, cols);
+        store64(&GROWS + z * 8, rows - 1);
+        store64(&ST + z * 8, 0);
+        store64(&SB + z * 8, rows - 2);
+        let wsz: [4] i64 = 0;
+        store8(&wsz, rows - 1); store8(&wsz + 2, cols);
+        syscall(SN_IOCTL, load64(&PM + z * 8), TIOCSWINSZ, &wsz, 0, 0, 0);
+        return 0;
+    }
     if sp == 0 {
         store64(&GCOLS, cols); store64(&GROWS, rows - 1);
         store64(&GCOLS + 8, cols); store64(&GROWS + 8, rows - 1);
@@ -850,6 +886,8 @@ fn set_split_size() -> i64 {
             syscall(SN_IOCTL, load64(&PM + 8), TIOCSWINSZ, &wsc, 0, 0, 0);
         }
     }
+    store64(&ST, 0); store64(&SB, load64(&GROWS) - 1);
+    store64(&ST + 8, 0); store64(&SB + 8, load64(&GROWS + 8) - 1);
     gclear_all();
     return 0;
 }
@@ -884,6 +922,12 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
             if load64(&FOC) == 0 { store64(&FOC, 1); } else { store64(&FOC, 0); }
         }
         store64(&DIRTY, 1);
+    } else if streq(&cmd, "ZOOM") == 1 {
+        if load64(&SPLIT) > 0 {
+            if load64(&ZOOM) == 1 { store64(&ZOOM, 0); } else { store64(&ZOOM, 1); }
+            set_split_size();
+            store64(&DIRTY, 1);
+        }
     } else if s_starts(&cmd, "SCROLL ") == 1 {
         let v: i64 = atoi(&cmd + 7);
         let p: i64 = load64(&FOC);
@@ -1061,6 +1105,11 @@ fn handle_ctrl(fd: i64, ch: i64) -> i64 {
         let b6: [32] byte = 0;
         store8(&b6, RS); strcpy(&b6 + 1, "SCROLL 0\n");
         cwrite(fd, &b6, slen(&b6));
+    }
+    if ch == 122 {
+        let b7: [32] byte = 0;
+        store8(&b7, RS); strcpy(&b7 + 1, "ZOOM\n");
+        cwrite(fd, &b7, slen(&b7));
     }
     if ch == 111 {
         let b: [32] byte = 0;
