@@ -337,6 +337,7 @@ fn svc_start_keep(i: i64) -> i64 {
         SACT[i] = 0;
         return 0 - 1;
     }
+    if SDLY[i] > 0 { usleep(SDLY[i] * 1000); }   # 重启延迟真正生效（防风暴）
     svc_start(i);
     print("[init] 重启 pid=");
     print_i64(SPID[i]);
