@@ -1,4 +1,4 @@
-# moinit —— Motoko LTS init 层 v1：服务表 + fork/exec + 重启策略
+# moinit —— Motoko LTS init 层 v3：服务表 + fork/exec + 重启策略 + 控制面
 #
 # v0（tools/moinit-actor.mo）是 actor 监督树：同一进程内协程级服务。
 # v1 换成真正的进程模型：每行 conf 拉起一个**子进程**，退出后按策略重启。
@@ -47,7 +47,11 @@ var SBUF: [1024] byte = 0;   # 状态文件内容（/var/run/motoko/sv.tsv）
 var SL: i64 = 0;
 var LP: [160] byte = 0;
 var LOGD: i64 = 0;          # 日志根（/var/log/motoko 或回退 /tmp/motoko）
-var STATP: i64 = 0;         # 状态文件路径      # 日志路径
+var STATP: i64 = 0;         # 状态文件路径（/var/run/motoko/sv.tsv 或回退 /tmp）
+var SDIR: i64 = 0;          # 运行目录（init.pid / init.log 落这里）
+var PB: [160] byte = 0;     # 路径拼接缓冲
+var PIB: [24] byte = 0;     # pid 十进制串
+var NBD: [24] byte = 0;     # 数字反转暂存
 var NB: [24] byte = 0;             # wait4 status（必须全局：局部会被优化掉）
 
 fn is_sp(c: i64) -> i64 {
@@ -262,6 +266,100 @@ fn on_hup() -> i64 { RELOAD = 1; return 0; }
 
 fn on_term() -> i64 { STOP = 1; return 0; }
 
+fn pid_itoa(addr: i64, v: i64) -> i64 {
+    let n: i64 = 0;
+    let x: i64 = v;
+    if x == 0 { store8(addr, 48); return 1; }
+    while x > 0 {
+        store8(&NBD + n, 48 + (x % 10));
+        x = x / 10;
+        n = n + 1;
+    }
+    let i: i64 = 0;
+    while i < n {
+        store8(addr + i, load8(&NBD + (n - 1 - i)));
+        i = i + 1;
+    }
+    return n;
+}
+
+fn cmp_str(a: i64, b: i64) -> i64 {
+    let i: i64 = 0;
+    let r: i64 = 1;
+    let stop: i64 = 0;
+    while stop == 0 {
+        let x: i64 = load8(a + i);
+        let y: i64 = load8(b + i);
+        if x != y { r = 0; stop = 1; } else {
+            if x == 0 { stop = 1; } else { i = i + 1; }
+        }
+    }
+    return r;
+}
+
+fn pid_path() -> i64 {
+    let i: i64 = 0;
+    let stop: i64 = 0;
+    while stop == 0 {
+        if i < 120 {
+            let c: i64 = load8(SDIR + i);
+            if c == 0 { stop = 1; } else { store8(&PB + i, c); i = i + 1; }
+        } else { stop = 1; }
+    }
+    store8(&PB + i + 0, 47);   store8(&PB + i + 1, 105);
+    store8(&PB + i + 2, 110);  store8(&PB + i + 3, 105);
+    store8(&PB + i + 4, 116);  store8(&PB + i + 5, 46);
+    store8(&PB + i + 6, 112);  store8(&PB + i + 7, 105);
+    store8(&PB + i + 8, 100);  store8(&PB + i + 9, 0);
+    return &PB;
+}
+
+fn init_log_path() -> i64 {
+    let i: i64 = 0;
+    let stop: i64 = 0;
+    while stop == 0 {
+        if i < 120 {
+            let c: i64 = load8(SDIR + i);
+            if c == 0 { stop = 1; } else { store8(&PB + i, c); i = i + 1; }
+        } else { stop = 1; }
+    }
+    store8(&PB + i + 0, 47);   store8(&PB + i + 1, 105);
+    store8(&PB + i + 2, 110);  store8(&PB + i + 3, 105);
+    store8(&PB + i + 4, 116);  store8(&PB + i + 5, 46);
+    store8(&PB + i + 6, 108);  store8(&PB + i + 7, 111);
+    store8(&PB + i + 8, 103);  store8(&PB + i + 9, 0);
+    return &PB;
+}
+
+fn write_pid() -> i64 {
+    let fd: i64 = fopen(pid_path(), 577, 420);
+    if fd >= 0 {
+        let n: i64 = pid_itoa(&PIB, syscall(39, 0, 0, 0, 0, 0, 0));
+        store8(&PIB + n, 10);
+        fwrite(fd, &PIB, n + 1);
+        fclose(fd);
+    }
+    return 0;
+}
+
+fn unlink_pid() -> i64 {
+    fs_rm(pid_path());
+    return 0;
+}
+
+fn daemonize() -> i64 {
+    let pid: i64 = sh_fork();
+    if pid < 0 { return 0 - 1; }
+    if pid > 0 { return 1; }                 # 父：交给调用方直接退出
+    syscall(112, 0, 0, 0, 0, 0, 0);           # setsid
+    let fd: i64 = fopen(init_log_path(), 1089, 420);
+    if fd >= 0 {
+        syscall(33, fd, 1, 0, 0, 0, 0);       # stdout → init.log
+        syscall(33, fd, 2, 0, 0, 0, 0);       # stderr → init.log
+    }
+    return 0;
+}
+
 fn mkdirs() -> i64 {
     syscall(83, "/var/log", 493, 0, 0, 0, 0);
     syscall(83, "/var/log/motoko", 493, 0, 0, 0, 0);
@@ -439,12 +537,14 @@ fn main() -> i64 {
     mkdirs();
     LOGD = "/var/log/motoko";
     STATP = "/var/run/motoko/sv.tsv";
+    SDIR = "/var/run/motoko";
     let probe: i64 = fopen("/var/log/motoko/.probe", 577, 420);
     if probe < 0 {
         # 非 root 或只读 /var：回退到 /tmp，但仍按同一套格式写，便于真机对比
         syscall(83, "/tmp/motoko", 493, 0, 0, 0, 0);
         LOGD = "/tmp/motoko";
         STATP = "/tmp/motoko-sv.tsv";
+        SDIR = "/tmp/motoko";
     } else {
         fclose(probe);
         fs_rm("/var/log/motoko/.probe");
@@ -453,8 +553,19 @@ fn main() -> i64 {
     signal(15, &on_term);
     signal(2, &on_term);
     let cp: i64 = "/etc/motoko/services.conf";
-    if argc() > 1 { cp = argv(1); }
+    let ai: i64 = 1;
+    let dm: i64 = 0;
+    if argc() > 1 {
+        if cmp_str(argv(1), "--daemon") == 1 { dm = 1; ai = 2; }
+    }
+    if argc() > ai { cp = argv(ai); }
     CFP = cp;
+    if dm == 1 {
+        let r: i64 = daemonize();
+        if r == 1 { return 0; }
+        if r < 0 { print("[init] daemon fork 失败\n"); return 1; }
+    }
+    write_pid();
     let n: i64 = load_conf(cp);
     print("[init] conf=");
     print(cp);
@@ -466,6 +577,7 @@ fn main() -> i64 {
         print("[init] 无服务表，空闲待命\n");
         while STOP == 0 { usleep(1000000); }
         print("[init] 收到停止信号，退出\n");
+        unlink_pid();
         return 0;
     }
     SACT[0] = 1; SACT[1] = 1; SACT[2] = 1; SACT[3] = 1;
@@ -529,6 +641,10 @@ fn main() -> i64 {
         if SPID[j] > 0 { syscall(62, SPID[j], 15, 0, 0, 0, 0); }
         j = j + 1;
     }
+    let z: i64 = 0;
+    while z < 16 { SACT[z] = 0; z = z + 1; }
+    write_state();                        # 收尾落盘：status 能看到 off
     print("[init] 监督结束\n");
+    unlink_pid();
     return 0;
 }
