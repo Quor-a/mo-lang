@@ -26,13 +26,13 @@
 - **实测**：try0（无 throw）/try1（跨函数 panic→caught2）/
   try2（同函数 panic）/try4（跨函数越界→oob-caught1）/
   try5（2|c2+1|3|99——合法索引不误捕获）直出 x86 全绿；
-  352_try_catch（嵌套/外层/循环内 try）rc=0；tests 424/102 与
-  v1.1303 基线完全一致（差异=0）
-- 限制（如实）：①触发点每处 +6 条指令（pushfq/push/test/je），
-  代码膨胀约 10%；②当日环境实测 v1.1303 与 v1.1304 均
-  424/102（104_component 等 component/uic 家族在编译错误路径
-  SEGV——错误 elf 仍产出设计下的预存问题，另立板块）；
-  ③a64 直出侧 try 尚未验证（mo2x a64 路径 v1.1303 已绿）
+  352_try_catch（嵌套/外层/循环内 try）rc=0；**tests 526/526 全绿**
+- 限制（如实）：①触发点每处约 +19 字节（pushfq/push/test/je/jae/
+  jmp×2），代码膨胀约 10%；②a64 直出侧 try 尚未验证（moc 直出
+  本身只产 x86；mo2x a64 路径 v1.1303 已绿）；③str.mo 内部
+  mem→vec→str 循环 import，单独编译 str.mo 走错误路径报
+  duplicate definition（rc=1 干净退出，非崩溃）——import 循环
+  检测另立板块
 
 ## v1.1303.0 —— try/catch arm64（内联汇编 setjmp/longjmp）
 
