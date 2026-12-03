@@ -1,8 +1,9 @@
 # motoko —— Motoko LTS 系统入口（发行版本体，墨语言实现）
 #
 # 这是发行版本体从 bash 脚本迁到墨语言的第一块砖：
-#   motoko info      系统身份（名称/版本/架构/存储/内存/已装包）
+#   motoko info      系统身份（名称/版本/架构/存储/内存/已装包/init）
 #   motoko version   单行版本
+#   motoko service   init 拉起的服务：pid/gen/状态/命令/存活
 #
 # 数据来源只用两条路：/etc 下的纯文本 + 内核导出的 procfs/sysfs + 系统调用。
 # 不 exec bash、不读 Ubuntu 的东西、不猜。
@@ -70,6 +71,97 @@ fn count_lines(path: i64) -> i64 {
     }
     if n > 0 && load8(&B + n - 1) != 10 { c = c + 1; }
     return c;
+}
+
+var F5: [5] i64 = 0;
+var L5: [5] i64 = 0;
+
+fn count_nl(buf: i64, n: i64) -> i64 {
+    let c: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if load8(buf + i) == 10 { c = c + 1; }
+        i = i + 1;
+    }
+    if n > 0 && load8(buf + n - 1) != 10 { c = c + 1; }
+    return c;
+}
+
+fn split_line(s: i64, e: i64) -> i64 {
+    let seg: i64 = 0;
+    let j: i64 = s;
+    let k: i64 = 0;
+    while k < 5 { F5[k] = s; L5[k] = 0; k = k + 1; }
+    while j < e {
+        if load8(&B + j) == 9 {
+            seg = seg + 1;
+            if seg < 5 { F5[seg] = j + 1; L5[seg] = 0; }
+        } else {
+            if seg < 5 { L5[seg] = L5[seg] + 1; }
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+
+fn num_from(buf: i64, n: i64) -> i64 {
+    let i: i64 = 0;
+    let v: i64 = 0;
+    let stop: i64 = 0;
+    while i < n {
+        if stop == 1 { } else {
+            let c: i64 = load8(buf + i);
+            if c >= 48 && c <= 57 { v = v * 10 + (c - 48); } else {
+                if v > 0 { stop = 1; }
+            }
+        }
+        i = i + 1;
+    }
+    return v;
+}
+
+fn init_pid() -> i64 {
+    let n: i64 = read_file("/var/run/motoko/init.pid", &B, 8191);
+    if n > 0 { return num_from(&B, n); }
+    let m: i64 = read_file("/tmp/motoko/init.pid", &B, 8191);
+    if m > 0 { return num_from(&B, m); }
+    return 0 - 1;
+}
+
+fn state_path() -> i64 {
+    let n: i64 = read_file("/var/run/motoko/sv.tsv", &B, 8191);
+    if n > 0 { return "/var/run/motoko/sv.tsv"; }
+    let m: i64 = read_file("/tmp/motoko-sv.tsv", &B, 8191);
+    if m > 0 { return "/tmp/motoko-sv.tsv"; }
+    return 0;
+}
+
+fn count_run(buf: i64, n: i64) -> i64 {
+    let c: i64 = 0;
+    let i: i64 = 0;
+    while i + 4 < n {
+        if load8(buf + i) == 9 && load8(buf + i + 1) == 114 && load8(buf + i + 2) == 117 && load8(buf + i + 3) == 110 && load8(buf + i + 4) == 9 { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+fn pseg(buf: i64, off: i64, len: i64) -> i64 {
+    let z: i64 = 0;
+    while z < len && z < 300 { store8(&K + z, load8(buf + off + z)); z = z + 1; }
+    store8(&K + z, 0);
+    print(&K);
+    return 0;
+}
+
+fn is_alive(pid: i64) -> i64 {
+    let pb: [96] byte = 0;
+    store8(&pb + 0, 47);   store8(&pb + 1, 112);
+    store8(&pb + 2, 114);  store8(&pb + 3, 111);
+    store8(&pb + 4, 99);   store8(&pb + 5, 47);
+    store8(&pb + 6, 0);
+    strcat_i64(&pb, pid);
+    return is_dir(&pb);
 }
 
 # 内存：/proc/meminfo 的 MemTotal / MemAvailable 换成 MB
@@ -201,6 +293,26 @@ fn cmd_info() -> i64 {
     print_i64(pk);
     print_nl();
 
+    let ip: i64 = init_pid();
+    if ip > 0 {
+        print("  init     : 运行中 pid=");
+        print_i64(ip);
+        let sp: i64 = state_path();
+        if sp != 0 {
+            let sn: i64 = read_file(sp, &B, 8191);
+            if sn > 0 {
+                print("，服务 ");
+                print_i64(count_run(&B, sn));
+                print(" run / ");
+                print_i64(count_nl(&B, sn));
+                print(" 个");
+            }
+        }
+        print_nl();
+    } else {
+        print("  init     : 未运行（motoko init start 启动）\n");
+    }
+
     let mb: i64 = meminfo_mb("MemTotal");
     if mb >= 0 {
         print("  内存总量 : ");
@@ -231,8 +343,47 @@ fn cmd_version() -> i64 {
     return 0;
 }
 
+fn cmd_service() -> i64 {
+    # 顺序要紧：init_pid() 会读进 B，必须先取 pid，再读状态文件
+    let ip: i64 = init_pid();
+    let sp: i64 = state_path();
+    if sp == 0 { print("没有状态文件：init 没跑过（用 motoko init start 启动）\n"); return 1; }
+    let n: i64 = read_file(sp, &B, 8191);
+    if n <= 0 { print("状态文件读不到\n"); return 1; }
+    print("Motoko init");
+    if ip > 0 { print("  pid="); print_i64(ip); } else { print("  （未运行；以下是最后一次落盘状态）"); }
+    print_nl();
+    print("  序号\tPID\tGEN\t状态\t命令\t存活\n");
+    let i: i64 = 0;
+    let ls: i64 = 0;
+    while i <= n {
+        if i == n || load8(&B + i) == 10 {
+            if i > ls {
+                split_line(ls, i);
+                print("  ");
+                pseg(&B, F5[0], L5[0]);
+                print("\t");
+                pseg(&B, F5[1], L5[1]);
+                print("\t");
+                pseg(&B, F5[2], L5[2]);
+                print("\t");
+                pseg(&B, F5[3], L5[3]);
+                print("\t");
+                pseg(&B, F5[4], L5[4]);
+                print("\t");
+                let pid: i64 = num_from(&B + F5[1], L5[1]);
+                if is_alive(pid) == 1 { print("up"); } else { print("down"); }
+                print_nl();
+            }
+            ls = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
 fn usage() -> i64 {
-    print("用法：motoko <info|version>\n");
+    print("用法：motoko <info|version|service>\n");
     return 0;
 }
 
@@ -240,5 +391,6 @@ fn main() -> i64 {
     if argc() < 2 { return usage(); }
     if strcmp(argv(1), "info") == 0 { return cmd_info(); }
     if strcmp(argv(1), "version") == 0 { return cmd_version(); }
+    if strcmp(argv(1), "service") == 0 || strcmp(argv(1), "svc") == 0 { return cmd_service(); }
     return usage();
 }
