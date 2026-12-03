@@ -3359,7 +3359,12 @@ fn main() -> i64 {
             print(&nm6); print("\n"); return 1; }
         let wx: i64 = 0;
         while wx < load64(&WN) {
-            sayn(wx); print(": "); sayn(load64(&PN + wx * 8)); print(" panes");
+            sayn(wx); print(": "); sayn(load64(&PN + wx * 8)); print(" panes ");
+            let fwx: i64 = wx * 4 + load64(&FOC + wx * 8);
+            let gcw: i64 = load64(&GCOLS + fwx * 8);
+            let grw: i64 = load64(&GROWS + fwx * 8);
+            if gcw > 0 { sayn(gcw); print("x"); sayn(grw); } else { print("--"); }
+            if load64(&FMT + wx * 8) == 1 { print(" 左右"); } else { print(" 上下"); }
             if wx == load64(&W) { print(" (active)"); }
             print("\n");
             wx = wx + 1;
