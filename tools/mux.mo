@@ -899,7 +899,7 @@ fn render(c: i64) -> i64 {
     if zo == 1 { fws(" | zoom"); }
     let zf: i64 = p0 + load64(&FOC + ww * 8);
     if load64(&VIEW + zf * 8) > 0 { fws(" | view "); fwn(load64(&VIEW + zf * 8)); }
-    fws(" | ^b % \" o z [ ] q d c n p\x1b[0m\x1b[K");
+    fws(" | ^b % \" o z [ ] q d c n p W\x1b[0m\x1b[K");
     let gr: i64 = load64(&GR + gslot(zf) * 8);
     let gc: i64 = load64(&GC + gslot(zf) * 8);
     let cy: i64 = load64(&RR + zf * 8) + gr + 1;
@@ -912,6 +912,103 @@ fn render(c: i64) -> i64 {
     strcat(&b, "\n");
     cwrite(c, &b, slen(&b));
     if load64(&FRL) > 0 { cwrite(c, &FR, load64(&FRL)); }
+    return 0;
+}
+
+fn reg_path(dst: i64) -> i64 {
+    strcpy(dst, "/tmp/mux.sessions");
+    return 0;
+}
+
+fn reg_add(name: i64) -> i64 {
+    let rp: [64] byte = 0;
+    reg_path(&rp);
+    let old: [4096] byte = 0;
+    let of: i64 = syscall(SN_OPEN, &rp, 0, 0, 0, 0, 0);
+    let olen: i64 = 0;
+    if of >= 0 { olen = rd_full(of, &old, 4000); cclose(of); }
+    if olen < 0 { olen = 0; }
+    let nw: [4352] byte = 0;
+    let q: i64 = 0;
+    let s0: i64 = 0;
+    let i0: i64 = 0;
+    let nl: i64 = slen(name);
+    while i0 < olen {
+        if load8(&old + i0) == 10 {
+            let same: i64 = 1;
+            let k: i64 = 0;
+            while k < nl { if load8(&old + s0 + k) != load8(name + k) { same = 0; } k = k + 1; }
+            if load8(&old + s0 + nl) != 9 { same = 0; }
+            if same == 0 {
+                let j: i64 = s0;
+                while j <= i0 { store8(&nw + q, load8(&old + j)); q = q + 1; j = j + 1; }
+            }
+            s0 = i0 + 1;
+        }
+        i0 = i0 + 1;
+    }
+    strcpy(&nw + q, name);
+    q = q + nl;
+    store8(&nw + q, 9);
+    let lb: [48] byte = 0;
+    cat_num(&lb, load64(&W) + 1);
+    strcat(&lb, "/");
+    cat_num(&lb, load64(&WN));
+    strcat(&lb, "\t");
+    cat_num(&lb, load64(&PN + load64(&W) * 8));
+    strcat(&lb, "\n");
+    strcat(&nw + q, &lb);
+    let wf: i64 = syscall(SN_OPEN, &rp, 577, 420, 0, 0, 0);
+    if wf < 0 { return -1; }
+    wr_full(wf, &nw, slen(&nw));
+    cclose(wf);
+    return 0;
+}
+
+fn reg_del(name: i64) -> i64 {
+    let rp: [64] byte = 0;
+    reg_path(&rp);
+    let old: [4096] byte = 0;
+    let of: i64 = syscall(SN_OPEN, &rp, 0, 0, 0, 0, 0);
+    let olen: i64 = 0;
+    if of >= 0 { olen = rd_full(of, &old, 4000); cclose(of); }
+    if olen < 0 { olen = 0; }
+    let nw: [4096] byte = 0;
+    let q: i64 = 0;
+    let s0: i64 = 0;
+    let i0: i64 = 0;
+    let nl: i64 = slen(name);
+    while i0 < olen {
+        if load8(&old + i0) == 10 {
+            let same: i64 = 1;
+            let k: i64 = 0;
+            while k < nl { if load8(&old + s0 + k) != load8(name + k) { same = 0; } k = k + 1; }
+            if load8(&old + s0 + nl) != 9 { same = 0; }
+            if same == 0 {
+                let j: i64 = s0;
+                while j <= i0 { store8(&nw + q, load8(&old + j)); q = q + 1; j = j + 1; }
+            }
+            s0 = i0 + 1;
+        }
+        i0 = i0 + 1;
+    }
+    let wf: i64 = syscall(SN_OPEN, &rp, 577, 420, 0, 0, 0);
+    if wf < 0 { return -1; }
+    wr_full(wf, &nw, q);
+    cclose(wf);
+    return 0;
+}
+
+fn wcopy(fw: i64, tw: i64) -> i64 {
+    let k: i64 = 0;
+    while k < 4 {
+        mp_copy(fw * 4 + k, tw * 4 + k);
+        k = k + 1;
+    }
+    store64(&PN + tw * 8, load64(&PN + fw * 8));
+    store64(&FMT + tw * 8, load64(&FMT + fw * 8));
+    store64(&FOC + tw * 8, load64(&FOC + fw * 8));
+    store64(&ZOOM + tw * 8, load64(&ZOOM + fw * 8));
     return 0;
 }
 
@@ -1188,6 +1285,27 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
             set_split_size();
             store64(&DIRTY, 1);
         }
+    } else if streq(&cmd, "WCLOSE") == 1 {
+        let wn5: i64 = load64(&WN);
+        if wn5 > 1 {
+            let wc5: i64 = load64(&W);
+            let np5: i64 = load64(&PN + wc5 * 8);
+            let pp5: i64 = 0;
+            while pp5 < np5 {
+                let mm5: i64 = load64(&PM + (wc5 * 4 + pp5) * 8);
+                if mm5 > 0 { cclose(mm5); }
+                store64(&PM + (wc5 * 4 + pp5) * 8, 0);
+                pp5 = pp5 + 1;
+            }
+            let lw5: i64 = wn5 - 1;
+            if wc5 != lw5 { wcopy(lw5, wc5); }
+            store64(&PN + lw5 * 8, 0);
+            store64(&WN, wn5 - 1);
+            let nw5: i64 = load64(&W);
+            if nw5 >= wn5 - 1 { store64(&W, wn5 - 2); }
+            set_split_size();
+            store64(&DIRTY, 1);
+        }
     } else if streq(&cmd, "WNEXT") == 1 {
         let wn2: i64 = load64(&WN);
         if wn2 > 1 {
@@ -1228,6 +1346,18 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
             store64(&VIEW + p * 8, nv);
         }
         store64(&DIRTY, 1);
+    } else if streq(&cmd, "INFO") == 1 {
+        let ib: [128] byte = 0;
+        strcpy(&ib, "I ");
+        strcat(&ib, &SESSNAME);
+        strcat(&ib, " win=");
+        cat_num(&ib, load64(&W) + 1);
+        strcat(&ib, "/");
+        cat_num(&ib, load64(&WN));
+        strcat(&ib, " panes=");
+        cat_num(&ib, load64(&PN + ww * 8));
+        strcat(&ib, "\n");
+        cwrite(c, &ib, slen(&ib));
     } else if s_starts(&cmd, "RES ") == 1 {
         let fr: [16] byte = 0;
         let fc: [16] byte = 0;
@@ -1324,6 +1454,7 @@ fn serve(c: i64) -> i64 {
         if load64(&SAVEC) > 200 {
             store64(&SAVEC, 0);
             state_save();
+            reg_add(&SESSNAME);
         }
         sleep_ms(8);
     }
@@ -1421,6 +1552,11 @@ fn handle_ctrl(fd: i64, ch: i64) -> i64 {
         let bc: [32] byte = 0;
         store8(&bc, RS); strcpy(&bc + 1, "WNEW\n");
         cwrite(fd, &bc, slen(&bc));
+    }
+    if ch == 87 {
+        let bw: [32] byte = 0;
+        store8(&bw, RS); strcpy(&bw + 1, "WCLOSE\n");
+        cwrite(fd, &bw, slen(&bw));
     }
     if ch == 38 {
         let b8: [32] byte = 0;
@@ -1599,6 +1735,7 @@ fn cmd_new(name: i64) -> i64 {
         }
         wk = wk + 1;
     }
+    reg_add(name);
     let pid: i64 = syscall(SN_FORK, 0, 0, 0, 0, 0, 0);
     if pid > 0 {
         print("会话 ");
@@ -1614,16 +1751,46 @@ fn cmd_new(name: i64) -> i64 {
     return 0;
 }
 
+fn lstrace(m: i64) -> i64 {
+    let c: [4] byte = 0;
+    store8(&c, m);
+    store8(&c + 1, 10);
+    print(&c);
+    return 0;
+}
+
 fn cmd_ls() -> i64 {
-    let rd: [64] byte = 0;
-    strcpy(&rd, "/tmp");
-    if dir_open(&rd) < 0 { return 1; }
-    let nn: [128] byte = 0;
+    let rp: [64] byte = 0;
+    reg_path(&rp);
+
+    let bf: [4096] byte = 0;
+    let f4: i64 = syscall(SN_OPEN, &rp, 0, 0, 0, 0, 0);
+    let n4: i64 = 0;
+    if f4 >= 0 { n4 = rd_full(f4, &bf, 4000); cclose(f4); }
     print("会话：\n");
-    while dir_next(&nn, 0) == 1 {
-        if s_starts(&nn, "mux-") == 1 && s_suffix(&nn, ".sock") == 1 { print("  "); print(&nn); print("\n"); }
+    if n4 <= 0 { print("  (无)\n"); return 0; }
+    store8(&bf + n4, 0);
+    let s5: i64 = 0;
+    let i5: i64 = 0;
+    while i5 < n4 {
+        if load8(&bf + i5) == 10 {
+            print("  ");
+            let j5: i64 = s5;
+            let tabc: i64 = 0;
+            while j5 < i5 {
+                let c5: i64 = load8(&bf + j5);
+                if c5 == 9 { if tabc == 0 { print("  win "); } else { print("  panes "); } tabc = tabc + 1; } else {
+                    let cb: [2] byte = 0;
+                    store8(&cb, c5);
+                    print(&cb);
+                }
+                j5 = j5 + 1;
+            }
+            print("\n");
+            s5 = i5 + 1;
+        }
+        i5 = i5 + 1;
     }
-    dir_close();
     return 0;
 }
 
@@ -1632,6 +1799,7 @@ fn cmd_kill(name: i64) -> i64 {
     mux_path(name, &sp);
     let pp: [128] byte = 0;
     pid_path(name, &pp);
+    reg_del(name);
     let pid: i64 = read_pid_file(name);
     if pid > 0 { syscall(SN_KILL, pid, 15, 0, 0, 0, 0); }
     syscall(SN_UNLINK, &sp, 0, 0, 0, 0, 0);
