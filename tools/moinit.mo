@@ -1,4 +1,4 @@
-# moinit —— Motoko LTS init 层 v3：服务表 + fork/exec + 重启策略 + 控制面
+# moinit —— Motoko LTS init 层 v4：服务表 + services.d 目录 + fork/exec + 重启策略 + 控制面
 #
 # v0（tools/moinit-actor.mo）是 actor 监督树：同一进程内协程级服务。
 # v1 换成真正的进程模型：每行 conf 拉起一个**子进程**，退出后按策略重启。
@@ -187,13 +187,14 @@ fn seg_policy(k: i64) -> i64 {
     return r;
 }
 
-fn load_conf(path: i64) -> i64 {
+fn load_conf_at(path: i64, base: i64) -> i64 {
     let n: i64 = read_file(path, &CFB, 2000);
     if n <= 0 { return 0; }
     CL = n;
     CI = 0;
-    SN = 0;
-    ALEN = 0;
+    # base==0 才是第一次加载：argv 池从头写；后续文件追加，不能清池
+    if base == 0 { ALEN = 0; }
+    SN = base;
     while 1 {
         skip_ws();
         if CI >= CL { return SN; }
@@ -216,6 +217,89 @@ fn load_conf(path: i64) -> i64 {
             }
         }
     }
+    return SN;
+}
+
+var XDBUF: [2048] byte = 0;
+var XDFD: i64 = 0;
+var XDPOS: i64 = 0;
+var XDLEN: i64 = 0;
+
+fn nm_end(nm: i64) -> i64 {
+    let i: i64 = 0;
+    while load8(&XDBUF + nm + i) != 0 && i < 120 { i = i + 1; }
+    return i;
+}
+
+fn is_conf(nm: i64, nl: i64) -> i64 {
+    if nl > 5 {
+        if load8(&XDBUF + nm + nl - 5) == 46 {
+            if load8(&XDBUF + nm + nl - 4) == 99 {
+                if load8(&XDBUF + nm + nl - 3) == 111 {
+                    if load8(&XDBUF + nm + nl - 2) == 110 {
+                        if load8(&XDBUF + nm + nl - 1) == 102 { return 1; }
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+fn join2(d: i64, nm: i64, nl: i64) -> i64 {
+    let i: i64 = 0;
+    let stop: i64 = 0;
+    while stop == 0 {
+        if i < 100 {
+            let c: i64 = load8(d + i);
+            if c == 0 { stop = 1; } else { store8(&PB + i, c); i = i + 1; }
+        } else { stop = 1; }
+    }
+    store8(&PB + i, 47);
+    i = i + 1;
+    let j: i64 = 0;
+    while j < nl && j < 100 { store8(&PB + i + j, load8(&XDBUF + nm + j)); j = j + 1; }
+    store8(&PB + i + j, 0);
+    return &PB;
+}
+
+fn load_dir_at(d: i64, base: i64) -> i64 {
+    let f: i64 = syscall(2, d, 0, 0, 0, 0, 0);
+    if f < 0 { return 0; }
+    XDFD = f;
+    XDPOS = 0;
+    XDLEN = 0;
+    SN = base;
+    let stop: i64 = 0;
+    while stop == 0 {
+        if XDPOS >= XDLEN {
+            XDLEN = syscall(217, XDFD, &XDBUF, 2048, 0, 0, 0);
+            XDPOS = 0;
+            if XDLEN <= 0 { stop = 1; }
+        }
+        if stop == 0 {
+            let rec: i64 = load8(&XDBUF + XDPOS + 16) + load8(&XDBUF + XDPOS + 17) * 256;
+            let nm: i64 = XDPOS + 19;
+            let nl: i64 = nm_end(nm);
+            XDPOS = XDPOS + rec;
+            if nl > 0 {
+                # 跳过 . / .. 与隐藏文件
+                if load8(&XDBUF + nm) != 46 {
+                    if is_conf(nm, nl) == 1 {
+                        if SN < 16 { load_conf_at(join2(d, nm, nl), SN); }
+                    }
+                }
+            }
+        }
+    }
+    syscall(3, XDFD, 0, 0, 0, 0, 0);
+    return SN - base;
+}
+
+fn load_all() -> i64 {
+    let n: i64 = load_conf_at(CFP, 0);
+    let m: i64 = load_dir_at("/etc/motoko/services.d", n);
+    SN = n + m;
     return SN;
 }
 
@@ -345,6 +429,31 @@ fn write_pid() -> i64 {
 fn unlink_pid() -> i64 {
     fs_rm(pid_path());
     return 0;
+}
+
+fn proc_alive(pid: i64) -> i64 {
+    let t: [40] byte = 0;
+    strcpy(&t, "/proc/");
+    pid_itoa(&t + 6, pid);
+    let fd: i64 = syscall(2, &t, 0, 0, 0, 0, 0);
+    if fd >= 0 {
+        syscall(3, fd, 0, 0, 0, 0, 0);
+        return 1;
+    }
+    return 0;
+}
+
+fn init_existing() -> i64 {
+    let n: i64 = read_file(pid_path(), &CFB, 2000);
+    if n <= 0 { return 0; }
+    let v: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = load8(&CFB + i);
+        if c >= 48 && c <= 57 { v = v * 10 + (c - 48); } else { if v > 0 { i = n; } }
+        i = i + 1;
+    }
+    return v;
 }
 
 fn daemonize() -> i64 {
@@ -494,7 +603,7 @@ fn stop_all() -> i64 {
 fn reload_all() -> i64 {
     print("[init] SIGHUP：冷重载（全停 → 重新读表 → 全起）\n");
     stop_all();
-    let n: i64 = load_conf(CFP);
+    let n: i64 = load_all();
     let i: i64 = 0;
     while i < 16 {
         SACT[i] = 0;
@@ -560,16 +669,28 @@ fn main() -> i64 {
     }
     if argc() > ai { cp = argv(ai); }
     CFP = cp;
+    # 单实例：同一运行目录只允许一个 init（两个实例会互相覆盖 state/pid/服务进程）
+    let ex: i64 = init_existing();
+    if ex > 0 {
+        if ex != syscall(39, 0, 0, 0, 0, 0, 0) {
+            if proc_alive(ex) == 1 {
+                print("[init] 已有实例 pid=");
+                print_i64(ex);
+                print(" 在跑，拒绝重复启动（先 motoko init stop）\n");
+                return 1;
+            }
+        }
+    }
     if dm == 1 {
         let r: i64 = daemonize();
         if r == 1 { return 0; }
         if r < 0 { print("[init] daemon fork 失败\n"); return 1; }
     }
     write_pid();
-    let n: i64 = load_conf(cp);
+    let n: i64 = load_all();
     print("[init] conf=");
     print(cp);
-    print(" 服务=");
+    print(" + services.d 服务=");
     print_i64(n);
     print_nl();
     if n == 0 {
