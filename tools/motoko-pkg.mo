@@ -1044,7 +1044,20 @@ fn cmd_build(arg: i64) -> i64 {
 }
 
 fn usage() -> i64 {
-    print("用法：motoko-pkg install <包|文件> | list | available | search <词> | info <包> | files <包> | owner <路径> | verify | remove <包>  [--root R]\n");
+    print("motoko pkg — Motoko 原生包管理器（墨语言实现，纯 syscall）\n");
+    print("  install <包|文件>   .mpk 安装；不解 deb/apk（那是 compat 域）\n");
+    print("  remove <包>         卸载\n");
+    print("  list                已安装\n");
+    print("  repo | available    仓库全部 .mpk\n");
+    print("  search <词>         按名字/说明搜索\n");
+    print("  info <文件>         看 manifest\n");
+    print("  files <包>          包内文件\n");
+    print("  owner <路径>        反查归属\n");
+    print("  verify              校验落地文件\n");
+    print("  status              包管理状态\n");
+    print("  update              重扫仓库（不再有 index.tsv）\n");
+    print("  build <目录>        由 manifest + payload/ 打 .mpk\n");
+    print("  [--root R]          在替身根目录里操作（测试用）\n");
     return 0;
 }
 
