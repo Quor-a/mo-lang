@@ -11642,3 +11642,21 @@ mo2x uic component DSL 展开 + 版本号规范：
 - 已上传 aarch64 二进制 qemu 实测：moc-aarch64 真编译产出 ELF、mo2x-aarch64 出 C。
 - 重建 dist 与线上资产逐字节比对（bin.moc-x86_64 md5 629b4699 一致）；checksums.txt 22 项与资产一一对应。
 - 已知缺陷（如实标注）：bin.moclite-aarch64 构建失败——mo2x C 后端对 moclite.mo 尾部输出缺陷（v1.1303/1304 双版本一致，"too few arguments to mo_syscall"+文件尾截断），待另立板块修。
+
+## 功能1：多形态构建进开发工具 —— mobuild（2026-12-03）
+- 新增 tools/mobuild.mo（墨语言实现，bin/mobuild）：读项目清单 mo.mod（name/version/main/toolbin），`mobuild [目录] -t <形态>` 一条命令产出任意形态，`-t all` 全流水线。
+- 形态与实测（/tmp/mbproj hello 工程）：
+  - elf：moc 直出静态 freestanding（31007B，运行 ✓）
+  - dynamic：mo2x c → gcc 动态 libc ELF（16936B，运行 ✓）
+  - so：mo2x cso → gcc -shared（libhello.so 27392B，ctypes mo_add(2,3)=5 ✓）
+  - obj：gcc -c（hello.o 21640B，C caller 链接运行 =42 ✓）
+  - a64：mo2x cfs-aarch64 → 交叉静态（68072B，qemu-aarch64-static 运行 ✓）
+  - musl：mo2x cfs → musl-gcc 静态（14336B，运行 ✓）
+  - interp：源码+依赖收集 → <name>.moapp.tar.gz（seed/mosh 解释执行）
+  - wasm：mo2x c → zig cc wasm32-wasi；本环境 zig 获取受阻（47MB 断点多次损坏），目标保留、zig 缺失时明确报错
+- 开发坑（实测换来的）：
+  ① heap.mo 的 malloc 必须配 heap2_init()——mem.mo 的 heap_init 是另一套 bump 分配器，混用即段错误（无输出直退）
+  ② str.mo strstr 返回下标（找不到 -1）不是指针——当地址写 = 必段错误
+  ③ 子进程 execve envp 不能传 0——空环境 gcc 找不到 cc1
+  ④ mo2x C 后端已知缺陷：print(实参为用户 fn 调用的表达式) 未分派 print_i64（内置调用/变量已分派）→ 运行期 SEGV；print_i64 显式可绕，待另立板块修
+- 工具链解析：mo.mod toolbin= 指定，或 cwd bin/moc 相对探测，或 PATH。
