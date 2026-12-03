@@ -11,6 +11,7 @@ import "io.mo";
 import "str.mo";
 import "fs.mo";
 import "dir.mo";
+import "sh.mo";
 
 var B: [8192] byte = 0;
 var K: [512] byte = 0;
@@ -826,12 +827,465 @@ fn usage() -> i64 {
     return 0;
 }
 
+
+# ---------------------------------------------------------------- doctor
+# 自检全部由墨语言完成：读文件、查 exec 位、试探可写。不 fork shell、不借 grep。
+var DOCC: [1024] i64 = 0;
+var DOCV: [1024] i64 = 0;
+var DOCW: [1024] i64 = 0;
+var DOCAV: [8] i64 = 0;
+var DF: i64 = 0;        # doctor 未通过项计数（墨语言不支持函数内 var）
+
+# 从 key=value 文本里取某个键的值，写进 ob（补 0），返回值长度；文件读不到返回 -1
+fn doc_kv(path: i64, key: i64, ob: i64) -> i64 {
+    let n: i64 = read_file(path, &DOCC, 1000);
+    if n <= 0 { return 0 - 1; }
+    let kl: i64 = strlen(key);
+    let i: i64 = 0;
+    while i < n {
+        if i == 0 || load8(&DOCC + i - 1) == 10 {
+            let j: i64 = 0;
+            let m: i64 = 1;
+            while j < kl {
+                if load8(&DOCC + i + j) != load8(key + j) { m = 0; j = kl; } else { j = j + 1; }
+            }
+            if m == 1 {
+                if load8(&DOCC + i + kl) == 61 {
+                    let v0: i64 = i + kl + 1;
+                    let vn: i64 = 0;
+                    let st: i64 = 0;
+                    while st == 0 {
+                        if v0 + vn >= n { st = 1; } else {
+                            if load8(&DOCC + v0 + vn) == 10 { st = 1; } else { vn = vn + 1; }
+                        }
+                    }
+                    let q: i64 = 0;
+                    while q < vn {
+                        store8(ob + q, load8(&DOCC + v0 + q));
+                        q = q + 1;
+                    }
+                    store8(ob + vn, 0);
+                    return vn;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn file_has(path: i64, needle: i64) -> i64 {
+    let n: i64 = read_file(path, &DOCC, 1000);
+    if n <= 0 { return 0; }
+    if strstr(&DOCC, needle) >= 0 { return 1; }
+    return 0;
+}
+
+fn d_ok(lbl: i64) { print("  \x1b[32m✓\x1b[0m "); print(lbl); print("\n"); }
+fn d_warn(lbl: i64) { print("  \x1b[33m!\x1b[0m "); print(lbl); print("\n"); }
+fn d_bad(lbl: i64) { print("  \x1b[31m✗\x1b[0m "); print(lbl); print("\n"); }
+
+fn cmd_doctor() -> i64 {
+    DF = 0;
+    print("\x1b[1mMotoko 自检\x1b[0m\n");
+
+    let idl: i64 = doc_kv("/etc/os-release", "ID", &DOCV);
+    if idl > 0 {
+        if streq(&DOCV, "motoko") == 1 { d_ok("系统身份：ID=motoko"); }
+        else { print("  \x1b[31m✗\x1b[0m 系统身份不是 motoko（ID="); print(&DOCV); print("）\n"); DF = DF + 1; }
+    } else { d_bad("/etc/os-release 读不到 ID"); DF = DF + 1; }
+
+    if sh_is_exec("/bin/msh") == 1 { d_ok("默认 shell msh 存在"); }
+    else { d_bad("msh 缺失"); DF = DF + 1; }
+
+    if sh_is_exec("/bin/bash") == 1 { d_ok("bash 兼容层存在"); }
+    else { d_warn("bash 兼容层缺失"); }
+
+    if sh_is_exec("/usr/bin/motoko") == 1 { d_ok("motoko 入口存在"); }
+    else { d_bad("motoko 缺失"); DF = DF + 1; }
+
+    let rn: i64 = doc_kv("/etc/motoko-version", "ROOTFS_VERSION", &DOCV);
+    if rn > 0 {
+        let bn: i64 = doc_kv("/etc/motoko-version", "BUILT_AT", &DOCW);
+        print("  \x1b[32m✓\x1b[0m rootfs 版本："); print(&DOCV);
+        print("（构建 ");
+        if bn > 0 { print(&DOCW); } else { print("?"); }
+        print("）\n");
+    } else { d_warn("rootfs 未标注版本（/etc/motoko-version 缺失）"); }
+
+    let ip: i64 = init_pid();
+    if ip > 0 {
+        if is_alive(ip) == 1 {
+            print("  \x1b[32m✓\x1b[0m init 层运行中 pid="); print_i64(ip); print("\n");
+        } else { d_warn("init.pid 是残留（进程已不在，motoko boot 可拉起）"); }
+    } else { d_warn("init 层未运行（motoko boot 拉起）"); }
+
+    if is_dir("/usr/lib/motoko/repo") == 1 { d_ok("原生包仓库存在"); }
+    else { d_warn("原生包仓库为空"); }
+
+    if sh_is_exec("/opt/compat/glibc/x86_64/ld-linux-x86-64.so.2") == 1 {
+        d_ok("glibc 兼容运行库存在（x86_64）");
+    } else {
+        if sh_is_exec("/opt/compat/glibc/aarch64/ld-linux-aarch64.so.1") == 1 { d_ok("glibc 兼容运行库存在（aarch64）"); }
+        else { d_warn("glibc 兼容运行库缺失"); }
+    }
+
+    if sh_is_exec("/usr/bin/mmk") == 1 {
+        let hs: i64 = 0;
+        if sh_is_exec("/opt/compat/mokernel/hello-static") == 1 { hs = 1; } else {
+            if sh_is_exec("/opt/compat/mokernel/hello-static-pie") == 1 { hs = 2; }
+        }
+        if hs > 0 {
+            store64(&DOCAV, "/usr/bin/mmk");
+            if hs == 1 { store64(&DOCAV + 8, "/opt/compat/mokernel/hello-static"); }
+            else { store64(&DOCAV + 8, "/opt/compat/mokernel/hello-static-pie"); }
+            store64(&DOCAV + 16, 0);
+            let w: i64 = sh_redirect_out(&DOCAV, "/dev/null", 0);
+            let code: i64 = (w >> 8) & 255;
+            if code == 0 { d_ok("MoKernel 用户态 ELF 执行器自检通过"); }
+            else { d_warn("MoKernel 存在但自检未通过"); }
+        } else { d_warn("MoKernel 存在但缺少 hello 自检样例"); }
+    } else { d_warn("MoKernel 执行器未安装"); }
+
+    if file_has("/etc/os-release", "ubuntu") == 1 { d_bad("系统身份仍含 ubuntu"); DF = DF + 1; }
+    else {
+        if file_has("/etc/os-release", "alpine") == 1 { d_bad("系统身份仍含 alpine"); DF = DF + 1; }
+        else {
+            if file_has("/etc/os-release", "debian") == 1 { d_bad("系统身份仍含 debian"); DF = DF + 1; }
+            else { d_ok("系统身份不含 Ubuntu/Alpine/Debian"); }
+        }
+    }
+
+    if is_dir("/sdcard") == 1 {
+        let fd: i64 = fopen("/sdcard/.mo-doctor", 577, 420);
+        if fd >= 0 {
+            fclose(fd);
+            fs_rm("/sdcard/.mo-doctor");
+            d_ok("/sdcard 可写");
+        } else { d_warn("/sdcard 只读"); }
+    } else { d_warn("/sdcard 未挂载"); }
+
+    if is_dir("/sys/kernel") == 1 { d_ok("Linux /sys 可读"); } else { d_warn("Linux /sys 不可读"); }
+
+    if fs_file_exists("/dev/null") == 1 {
+        let fd2: i64 = fopen("/dev/null", 1, 0);
+        if fd2 >= 0 { fclose(fd2); d_ok("Linux /dev/null 可用"); } else { d_warn("Linux /dev/null 不可写"); }
+    } else { d_warn("Linux /dev/null 不存在"); }
+
+    print("\n");
+    if DF == 0 { print("结论：Motoko 用户态健康。\n"); return 0; }
+    print("结论："); print_i64(DF); print(" 项未通过。\n");
+    return 1;
+}
+
+
+# ---------------------------------------------------------------- init deps
+# 依赖表：读主表 + services.d，抽 basename 与 after=，给出依赖关系与拓扑启动顺序。
+var DEPB: [4096] byte = 0;
+var DTMP: [256] byte = 0;
+var DTMP2: [160] byte = 0;
+var DSD: [256] byte = 0;
+var DSTY: [8] byte = 0;
+var DFP: [512] byte = 0;
+var DEPN: [640] byte = 0;      # 名字池
+var DEPD: [1024] byte = 0;     # 依赖池
+var DNO: [16] i64 = 0;
+var DNL: [16] i64 = 0;
+var DDO: [16] i64 = 0;
+var DDL: [16] i64 = 0;
+var DSRC: [16] i64 = 0;   # 0=主表 1=services.d（对齐 bash 的表序：主表在前）
+var DNUM: i64 = 0;
+var DPL: i64 = 0;
+var DQL: i64 = 0;
+var DONE: [16] i64 = 0;
+var DRUN: i64 = 0;
+var DPROG: i64 = 0;
+var DSEEN: i64 = 0;
+
+fn dep_add(nm: i64, ln: i64, dm: i64, dl: i64, src: i64) -> i64 {
+    if ln <= 0 { return 0; }
+    let k: i64 = 0;
+    while k < DNUM {
+        if DNL[k] == ln {
+            let j: i64 = 0;
+            let m: i64 = 1;
+            while j < ln {
+                if load8(nm + j) != load8(&DEPN + DNO[k] + j) { m = 0; j = ln; } else { j = j + 1; }
+            }
+            if m == 1 { return 0; }
+        }
+        k = k + 1;
+    }
+    if DNUM >= 16 { return 0; }
+    DNO[DNUM] = DPL;
+    DNL[DNUM] = ln;
+    let i: i64 = 0;
+    while i < ln {
+        store8(&DEPN + DPL + i, load8(nm + i));
+        i = i + 1;
+    }
+    store8(&DEPN + DPL + ln, 0);
+    DPL = DPL + ln + 1;
+    DDO[DNUM] = DQL;
+    DDL[DNUM] = dl;
+    DSRC[DNUM] = src;
+    let q: i64 = 0;
+    while q < dl {
+        store8(&DEPD + DQL + q, load8(dm + q));
+        q = q + 1;
+    }
+    store8(&DEPD + DQL + dl, 0);
+    DQL = DQL + dl + 1;
+    DNUM = DNUM + 1;
+    return 0;
+}
+
+# 一行配置 → 一条服务记录
+fn dep_line(p: i64, n: i64, src: i64) -> i64 {
+    let i: i64 = 0;
+    let sk: i64 = 0;
+    while sk == 0 && i < n {
+        if load8(p + i) == 32 { i = i + 1; } else {
+            if load8(p + i) == 9 { i = i + 1; } else { sk = 1; }
+        }
+    }
+    if i >= n { return 0; }
+    if load8(p + i) == 35 { return 0; }
+    let m: i64 = 0;
+    while i < n {
+        store8(&DTMP + m, load8(p + i));
+        i = i + 1;
+        m = m + 1;
+        if m >= 250 { i = n; }
+    }
+    store8(&DTMP + m, 0);
+
+    let pipe: i64 = strchr(&DTMP, 124);
+    if pipe < 0 { pipe = m; }
+    let e: i64 = 0;
+    let st2: i64 = 0;
+    while st2 == 0 && e < pipe {
+        if load8(&DTMP + e) == 32 { st2 = 1; } else {
+            if load8(&DTMP + e) == 9 { st2 = 1; } else { e = e + 1; }
+        }
+    }
+    if e <= 0 { return 0; }
+    let b: i64 = 0;
+    let j: i64 = 0;
+    while j < e {
+        if load8(&DTMP + j) == 47 { b = j + 1; }
+        j = j + 1;
+    }
+    let nl: i64 = e - b;
+    let ao: i64 = strstr(&DTMP, "after=");
+    let dl: i64 = 0;
+    if ao >= 0 {
+        let v0: i64 = ao + 6;
+        let q: i64 = v0;
+        let vn: i64 = 0;
+        let end: i64 = 0;
+        while end == 0 {
+            if q >= m { end = 1; } else {
+                if load8(&DTMP + q) == 124 { end = 1; } else {
+                    if load8(&DTMP + q) != 32 && load8(&DTMP + q) != 9 {
+                        store8(&DTMP2 + vn, load8(&DTMP + q));
+                        vn = vn + 1;
+                    }
+                    q = q + 1;
+                }
+            }
+        }
+        store8(&DTMP2 + vn, 0);
+        dl = vn;
+    }
+    dep_add(&DTMP + b, nl, &DTMP2, dl, src);
+    return 0;
+}
+
+fn dep_file(path: i64, src: i64) -> i64 {
+    let n: i64 = read_file(path, &DEPB, 4000);
+    if n <= 0 { return 0; }
+    let i: i64 = 0;
+    let ls: i64 = 0;
+    let end: i64 = 0;
+    while end == 0 {
+        if i >= n {
+            if i > ls { dep_line(&DEPB + ls, i - ls, src); }
+            end = 1;
+        } else {
+            if load8(&DEPB + i) == 10 {
+                dep_line(&DEPB + ls, i - ls, src);
+                ls = i + 1;
+                i = i + 1;
+            } else { i = i + 1; }
+        }
+    }
+    return 0;
+}
+
+fn dep_done_seg(off: i64, ln: i64) -> i64 {
+    let i: i64 = 0;
+    while i < DNUM {
+        if DONE[i] == 1 && DNL[i] == ln {
+            let j: i64 = 0;
+            let m: i64 = 1;
+            while j < ln {
+                if load8(&DEPD + off + j) != load8(&DEPN + DNO[i] + j) { m = 0; j = ln; } else { j = j + 1; }
+            }
+            if m == 1 { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn dep_row(k: i64) -> i64 {
+    let l: i64 = DNL[k];
+    print(&DEPN + DNO[k]);
+    let sp: i64 = 20 - l;
+    if sp < 1 { sp = 1; }
+    let s2: i64 = 0;
+    while s2 < sp { print(" "); s2 = s2 + 1; }
+    if DDL[k] == 0 { print("-\n"); } else { print(&DEPD + DDO[k]); print("\n"); }
+    return 0;
+}
+
+
+var DSW: i64 = 0;
+
+fn dep_cmp(a: i64, b: i64) -> i64 {
+    if DSRC[a] < DSRC[b] { return 0 - 1; }
+    if DSRC[a] > DSRC[b] { return 1; }
+    let i: i64 = 0;
+    let m: i64 = 0;
+    let r: i64 = 0;
+    while m == 0 && i < DNL[a] && i < DNL[b] {
+        let x: i64 = load8(&DEPN + DNO[a] + i);
+        let y: i64 = load8(&DEPN + DNO[b] + i);
+        if x != y { if x < y { r = 0 - 1; } else { r = 1; } m = 1; } else { i = i + 1; }
+    }
+    if m == 0 {
+        if DNL[a] < DNL[b] { r = 0 - 1; }
+        if DNL[a] > DNL[b] { r = 1; }
+    }
+    return r;
+}
+
+fn dep_swap(i: i64, j: i64) -> i64 {
+    DSW = DNO[i]; DNO[i] = DNO[j]; DNO[j] = DSW;
+    DSW = DNL[i]; DNL[i] = DNL[j]; DNL[j] = DSW;
+    DSW = DDO[i]; DDO[i] = DDO[j]; DDO[j] = DSW;
+    DSW = DDL[i]; DDL[i] = DDL[j]; DDL[j] = DSW;
+    DSW = DSRC[i]; DSRC[i] = DSRC[j]; DSRC[j] = DSW;
+    return 0;
+}
+
+# 表按名字升序 —— 与 bash 版（services.d 走 glob 的字母序）对齐，输出可 diff
+fn dep_sort() -> i64 {
+    let i: i64 = 0;
+    while i < DNUM {
+        let j: i64 = i + 1;
+        let mi: i64 = i;
+        while j < DNUM {
+            if dep_cmp(j, mi) < 0 { mi = j; }
+            j = j + 1;
+        }
+        if mi != i { dep_swap(i, mi); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn cmd_init_deps() -> i64 {
+    DNUM = 0; DPL = 0; DQL = 0;
+    dep_file("/etc/motoko/services.conf", 0);
+    let d: i64 = dir_open("/etc/motoko/services.d");
+    if d >= 0 {
+        let on: i64 = 0;
+        while on == 0 {
+            let r: i64 = dir_next(&DSD, &DSTY);
+            if r <= 0 { on = 1; } else {
+                if str_ends_with(&DSD, ".conf") == 1 {
+                    strcpy(&DFP, "/etc/motoko/services.d/");
+                    strcat(&DFP, &DSD);
+                    dep_file(&DFP, 1);
+                }
+            }
+        }
+        dir_close();
+    }
+    if DNUM == 0 {
+        print("没有服务（/etc/motoko/services.conf 与 /etc/motoko/services.d 都为空）\n");
+        return 0;
+    }
+    dep_sort();
+    print("服务                 依赖\n");
+    let k: i64 = 0;
+    while k < DNUM { dep_row(k); k = k + 1; }
+
+    k = 0;
+    while k < 16 { DONE[k] = 0; k = k + 1; }
+    DRUN = 0; DPROG = 1; DSEEN = 0;
+    print("启动顺序：");
+    while DRUN < DNUM && DPROG == 1 {
+        DPROG = 0;
+        k = 0;
+        while k < DNUM {
+            if DONE[k] == 0 {
+                let ok: i64 = 1;
+                let dl: i64 = DDL[k];
+                let q: i64 = 0;
+                let ds: i64 = 0;
+                let st: i64 = 0;
+                while st == 0 {
+                    if q >= dl {
+                        if q > ds { if dep_done_seg(DDO[k] + ds, q - ds) == 0 { ok = 0; } }
+                        st = 1;
+                    } else {
+                        if load8(&DEPD + DDO[k] + q) == 44 {
+                            if q > ds { if dep_done_seg(DDO[k] + ds, q - ds) == 0 { ok = 0; } }
+                            ds = q + 1;
+                        }
+                        q = q + 1;
+                    }
+                }
+                if ok == 1 {
+                    if DSEEN > 0 { print(" → "); }
+                    print(&DEPN + DNO[k]);
+                    DSEEN = DSEEN + 1;
+                    DONE[k] = 1;
+                    DRUN = DRUN + 1;
+                    DPROG = 1;
+                }
+            }
+            k = k + 1;
+        }
+    }
+    print("\n");
+    if DRUN < DNUM {
+        print("不可达（依赖缺失或成环）：");
+        k = 0;
+        let f2: i64 = 0;
+        while k < DNUM {
+            if DONE[k] == 0 {
+                if f2 > 0 { print(" "); }
+                print(&DEPN + DNO[k]);
+                f2 = f2 + 1;
+            }
+            k = k + 1;
+        }
+        print("\n");
+    }
+    return 0;
+}
+
 fn main() -> i64 {
     if argc() < 2 { return usage(); }
     if strcmp(argv(1), "info") == 0 { return cmd_info(); }
     if strcmp(argv(1), "version") == 0 { return cmd_version(); }
     if strcmp(argv(1), "service") == 0 || strcmp(argv(1), "svc") == 0 { return cmd_service(); }
     if strcmp(argv(1), "boot") == 0 { return cmd_boot(); }
+    if strcmp(argv(1), "doctor") == 0 { return cmd_doctor(); }
     if strcmp(argv(1), "init") == 0 {
         if argc() < 3 { return cmd_init_status(); }
         if strcmp(argv(2), "status") == 0 { return cmd_init_status(); }
@@ -851,6 +1305,7 @@ fn main() -> i64 {
             if argc() > 4 { if strcmp(argv(4), "--now") == 0 { nw2 = 1; } }
             return cmd_init_disable(argv(3), nw2);
         }
+        if strcmp(argv(2), "deps") == 0 { return cmd_init_deps(); }
         if strcmp(argv(2), "logs") == 0 {
             if argc() < 4 { print("用法：motoko init logs <名|序号> [行数]\n"); return 1; }
             let ln: i64 = 20;
