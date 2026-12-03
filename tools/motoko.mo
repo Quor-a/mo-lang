@@ -382,8 +382,447 @@ fn cmd_service() -> i64 {
     return 0;
 }
 
+
+# ==========================================================================
+#  init 控制面：由墨语言接管（此前是 bash 前端做的）
+#  本段的每条命令都只用文件 + 系统调用，不 exec bash、不读外部工具输出。
+# ==========================================================================
+import "thread.mo";
+
+var SB: [16384] byte = 0;      # 日志尾部
+var NMB: [128] byte = 0;       # 名字/basename
+var T1: [160] byte = 0;        # enable 三段
+var T2: [160] byte = 0;
+var T3: [160] byte = 0;
+var AV: [4] i64 = 0;
+var ENVP: [1] i64 = 0;
+
+var STN: i64 = 0;
+var S_IDX: [16] i64 = 0;
+var S_PID: [16] i64 = 0;
+var S_GEN: [16] i64 = 0;
+var S_STO: [16] i64 = 0;
+var S_STL: [16] i64 = 0;
+var S_OFF: [16] i64 = 0;
+var S_LEN: [16] i64 = 0;
+var TG: [16] i64 = 0;          # restart 目标（行下标）
+var TP: [16] i64 = 0;          # restart 目标的原 pid
+var TN: i64 = 0;               # restart 目标数
+
+fn kkill(pid: i64, sig: i64) -> i64 {
+    return syscall(62, pid, sig, 0, 0, 0, 0);
+}
+
+# 只接受 always / onfail / never
+fn pol_ok(s: i64) -> i64 {
+    if strcmp(s, "always") == 0 { return 1; }
+    if strcmp(s, "onfail") == 0 { return 1; }
+    if strcmp(s, "never") == 0 { return 1; }
+    return 0;
+}
+
+fn num_ok(s: i64) -> i64 {
+    let n: i64 = strlen(s);
+    if n == 0 { return 1; }
+    let i: i64 = 0;
+    while i < n {
+        if is_digit(load8(s + i)) != 1 { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 读状态文件到 B 并解析成 S_* 表。0 成功
+fn state_find() -> i64 {
+    let sp: i64 = state_path();
+    if sp == 0 { return 0 - 1; }
+    let n: i64 = read_file(sp, &B, 8191);
+    if n <= 0 { return 0 - 1; }
+    let i: i64 = 0;
+    let ls: i64 = 0;
+    STN = 0;
+    while i <= n {
+        if i == n || load8(&B + i) == 10 {
+            if i > ls {
+                if STN < 16 {
+                    split_line(ls, i);
+                    S_IDX[STN] = num_from(&B + F5[0], L5[0]);
+                    S_PID[STN] = num_from(&B + F5[1], L5[1]);
+                    S_GEN[STN] = num_from(&B + F5[2], L5[2]);
+                    S_STO[STN] = F5[3];
+                    S_STL[STN] = L5[3];
+                    S_OFF[STN] = F5[4];
+                    S_LEN[STN] = L5[4];
+                    STN = STN + 1;
+                }
+            }
+            ls = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# key 命中第 i 行：序号（十进制字符串）或命令的程序 basename
+fn match_key(key: i64, i: i64) -> i64 {
+    let pb: [24] byte = 0;
+    str_itoa_base(&pb, S_IDX[i], 10);
+    if strcmp(key, &pb) == 0 { return 1; }
+    let c: i64 = &B + S_OFF[i];
+    let k: i64 = 0;
+    let last: i64 = 0;
+    while k < S_LEN[i] && load8(c + k) != 0 && load8(c + k) != 32 {
+        if load8(c + k) == 47 { last = k + 1; }
+        k = k + 1;
+    }
+    let z: i64 = 0;
+    while last + z < k && z < 120 {
+        store8(&NMB + z, load8(c + last + z));
+        z = z + 1;
+    }
+    store8(&NMB + z, 0);
+    if strcmp(key, &NMB) == 0 { return 1; }
+    return 0;
+}
+
+fn cmd_init_status() -> i64 {
+    let ip: i64 = init_pid();
+    let alive: i64 = 0;
+    if ip > 0 { if is_alive(ip) == 1 { alive = 1; } }
+    if state_find() != 0 { print("没有状态文件：init 没跑过（motoko boot 或 motoko init start）\n"); return 1; }
+    print("Motoko init");
+    if alive == 1 { print("  pid="); print_i64(ip); print(" 运行中"); }
+    else { print("  未运行（以下是最后一次落盘状态）"); }
+    print_nl();
+    print("  序号\tPID\tGEN\t状态\t命令\t存活\n");
+    let i: i64 = 0;
+    while i < STN {
+        print("  "); print_i64(S_IDX[i]); print("\t");
+        print_i64(S_PID[i]); print("\t");
+        print_i64(S_GEN[i]); print("\t");
+        pseg(&B, S_STO[i], S_STL[i]); print("\t");
+        pseg(&B, S_OFF[i], S_LEN[i]); print("\t");
+        if S_PID[i] > 0 { if is_alive(S_PID[i]) == 1 { print("up"); } else { print("down"); } }
+        else { print("-"); }
+        print_nl();
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn cmd_init_reload() -> i64 {
+    let ip: i64 = init_pid();
+    if ip <= 0 { print("init 未运行（找不到 init.pid）\n"); return 1; }
+    if is_alive(ip) != 1 { print("init.pid 是残留（pid="); print_i64(ip); print(" 已不存在）\n"); return 1; }
+    if kkill(ip, 1) != 0 { print("发送 SIGHUP 失败 pid="); print_i64(ip); print_nl(); return 1; }
+    print("已向 init(pid "); print_i64(ip); print(") 发送 SIGHUP：增量重载（命令没变的不动）\n");
+    return 0;
+}
+
+fn cmd_init_stop() -> i64 {
+    let ip: i64 = init_pid();
+    if ip <= 0 { print("init 未运行\n"); return 0; }
+    if is_alive(ip) != 1 { print("init.pid 是残留（pid="); print_i64(ip); print(" 已不存在）\n"); return 0; }
+    kkill(ip, 15);
+    let w: i64 = 0;
+    while w < 50 {
+        if is_alive(ip) != 1 { print("init 已停止\n"); return 0; }
+        usleep_safe(100000);
+        w = w + 1;
+    }
+    print("init 未在 5 秒内退出 pid="); print_i64(ip); print_nl();
+    return 1;
+}
+
+fn cmd_init_restart(ac: i64) -> i64 {
+    if state_find() != 0 { print("没有状态文件（init 还没跑过）\n"); return 1; }
+    TN = 0;
+    if ac > 3 {
+        let a: i64 = 3;
+        while a < ac {
+            let hit: i64 = 0 - 1;
+            let i: i64 = 0;
+            while i < STN {
+                if match_key(argv(a), i) == 1 { hit = i; i = STN; } else { i = i + 1; }
+            }
+            if hit >= 0 {
+                if S_PID[hit] > 0 {
+                    if is_alive(S_PID[hit]) == 1 {
+                        TG[TN] = hit; TP[TN] = S_PID[hit]; TN = TN + 1;
+                    } else { print("服务 "); print(argv(a)); print(" 没在跑（pid 已不存在）\n"); }
+                } else { print("服务 "); print(argv(a)); print(" 没在跑（pid=0）\n"); }
+            } else { print("没有服务 "); print(argv(a)); print("（先 motoko init status 看序号/命令）\n"); }
+            a = a + 1;
+        }
+    } else {
+        let i: i64 = 0;
+        while i < STN {
+            if S_PID[i] > 0 {
+                if is_alive(S_PID[i]) == 1 { TG[TN] = i; TP[TN] = S_PID[i]; TN = TN + 1; }
+            }
+            i = i + 1;
+        }
+    }
+    if TN == 0 { print("没有正在运行的服务\n"); return 1; }
+    let t: i64 = 0;
+    while t < TN { kkill(TP[t], 15); t = t + 1; }
+    print("已对 "); print_i64(TN); print(" 个服务发 SIGTERM（always/onfail 自动拉起，never 不会）\n");
+    let w: i64 = 0;
+    let done: i64 = 0;
+    while w < 40 {
+        if done == 1 { w = 40; } else {
+            usleep_safe(100000);
+            state_find();
+            let ok2: i64 = 1;
+            let t2: i64 = 0;
+            while t2 < TN {
+                let ix: i64 = TG[t2];
+                if ix < STN { if S_PID[ix] == TP[t2] { ok2 = 0; } } else { ok2 = 0; }
+                t2 = t2 + 1;
+            }
+            if ok2 == 1 { done = 1; }
+            w = w + 1;
+        }
+    }
+    let t3: i64 = 0;
+    while t3 < TN {
+        let ix3: i64 = TG[t3];
+        if ix3 < STN {
+            if S_PID[ix3] != TP[t3] {
+                print("  ✔ 序号 "); print_i64(S_IDX[ix3]);
+                print("  pid "); print_i64(TP[t3]); print(" → "); print_i64(S_PID[ix3]); print_nl();
+            } else {
+                print("  · 序号 "); print_i64(S_IDX[ix3]); print("  仍 pid="); print_i64(S_PID[ix3]);
+                print("（never 策略不自动拉起；索引变化时 motoko init status 复核）\n");
+            }
+        } else { print("  · 目标已不在新表里（服务表被删改了）\n"); }
+        t3 = t3 + 1;
+    }
+    return 0;
+}
+
+fn cmd_init_list() -> i64 {
+    let d: i64 = "/etc/motoko/services.d";
+    if is_dir(d) != 1 { print("没有启用的服务（"); print(d); print(" 不存在）\n"); return 0; }
+    let fd: i64 = dir_open(d);
+    if fd < 0 { print("打不开 "); print(d); print_nl(); return 1; }
+    let c: i64 = 0;
+    let ty: i64 = 0;
+    while dir_next(&NMB, &ty) == 1 {
+        if load8(&NMB) != 46 {
+            if str_ends_with(&NMB, ".conf") == 1 {
+                print("  "); print(&NMB); print_nl();
+                c = c + 1;
+            }
+        }
+    }
+    dir_close();
+    if c == 0 { print("  目录为空（"); print(d); print("）\n"); }
+    else { print("  共 "); print_i64(c); print(" 个；改完 motoko init reload\n"); }
+    return 0;
+}
+
+fn tail_into(path: i64, lines: i64) -> i64 {
+    let fd: i64 = fopen(path, 0, 0);
+    if fd < 0 { return 0 - 1; }
+    let sz: i64 = fs_file_size(path);
+    if sz > 8192 { syscall(8, fd, sz - 8192, 0, 0, 0, 0); }
+    let n: i64 = fread(fd, &SB, 8191);
+    fclose(fd);
+    if n <= 0 { print("（空日志）\n"); return 0; }
+    store8(&SB + n, 0);
+    let nl: i64 = 0;
+    let i: i64 = 0;
+    while i < n { if load8(&SB + i) == 10 { nl = nl + 1; } i = i + 1; }
+    let skip: i64 = nl - lines;
+    if skip <= 0 { skip = 0; }
+    let cnt: i64 = 0;
+    let p: i64 = 0;
+    let st: i64 = 0;
+    while st == 0 {
+        if p >= n { st = 1; } else {
+            if cnt >= skip { st = 1; } else {
+                if load8(&SB + p) == 10 { cnt = cnt + 1; }
+                p = p + 1;
+            }
+        }
+    }
+    while p < n {
+        let c2: i64 = load8(&SB + p);
+        if c2 != 10 || p < n - 1 { }
+        p = p + 1;
+    }
+    # 直接整段写出（含换行）
+    let q: i64 = 0;
+    let st2: i64 = 0;
+    let sp2: i64 = 0;
+    # 重新定位：第 skip 个换行之后
+    q = 0; cnt = 0; st2 = 0;
+    while st2 == 0 {
+        if q >= n { st2 = 1; } else {
+            if cnt >= skip { st2 = 1; } else {
+                if load8(&SB + q) == 10 { cnt = cnt + 1; }
+                q = q + 1;
+            }
+        }
+    }
+    sp2 = q;
+    fwrite(1, &SB + sp2, n - sp2);
+    return 0;
+}
+
+fn cmd_init_logs(key: i64, lines: i64) -> i64 {
+    if state_find() != 0 { print("没有状态文件（init 还没跑过）\n"); return 1; }
+    let hit: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < STN {
+        if match_key(key, i) == 1 { hit = i; i = STN; } else { i = i + 1; }
+    }
+    if hit < 0 { print("没有服务 "); print(key); print_nl(); return 1; }
+    let p1: [128] byte = 0;
+    strcpy(&p1, "/var/log/motoko/sv");
+    strcat_i64(&p1, S_IDX[hit]);
+    strcat(&p1, ".log");
+    if fs_file_exists(&p1) == 1 { return tail_into(&p1, lines); }
+    let p2: [128] byte = 0;
+    strcpy(&p2, "/tmp/motoko/sv");
+    strcat_i64(&p2, S_IDX[hit]);
+    strcat(&p2, ".log");
+    if fs_file_exists(&p2) == 1 { return tail_into(&p2, lines); }
+    print("没有日志：/var/log/motoko 与 /tmp/motoko 下都没有 sv");
+    print_i64(S_IDX[hit]);
+    print(".log\n");
+    return 1;
+}
+
+fn cmd_boot() -> i64 {
+    let ip: i64 = init_pid();
+    if ip > 0 { if is_alive(ip) == 1 { print("init 已在运行 pid="); print_i64(ip); print_nl(); return 0; } }
+    if fs_file_exists("/usr/lib/motoko/bin/moinit") != 1 { print("moinit 缺失：/usr/lib/motoko/bin/moinit\n"); return 1; }
+    let svc: i64 = "/etc/motoko/services.conf";
+    if fs_file_exists(svc) != 1 { print("[boot] 服务表不存在，init 将空闲待命\n"); }
+    store64(&AV, "moinit");
+    store64(&AV + 8, "--daemon");
+    store64(&AV + 16, svc);
+    store64(&AV + 24, 0);
+    store64(&ENVP, 0);
+    let pid: i64 = syscall(57, 0, 0, 0, 0, 0, 0);
+    if pid == 0 {
+        syscall(59, "/usr/lib/motoko/bin/moinit", &AV, &ENVP, 0, 0, 0);
+        syscall(60, 127, 0, 0, 0, 0, 0);
+    }
+    let w: i64 = 0;
+    while w < 40 {
+        let p2: i64 = init_pid();
+        if p2 > 0 { print("init 已启动 pid="); print_i64(p2); print("  服务表="); print(svc); print_nl(); return 0; }
+        usleep_safe(100000);
+        w = w + 1;
+    }
+    print("init 未能写出 init.pid（详见 /var/run/motoko/init.log 或 /tmp/motoko/init.log）\n");
+    return 1;
+}
+
+
+# 写 /etc/motoko/services.d/<名>.conf。规格必须三段：程序 | 策略 | 延迟
+fn trimbuf(b: i64) -> i64 {
+    let n: i64 = strlen(b);
+    let s: i64 = 0;
+    let st: i64 = 0;
+    while st == 0 {
+        if s >= n { st = 1; } else {
+            if is_space(load8(b + s)) == 1 { s = s + 1; } else { st = 1; }
+        }
+    }
+    let e: i64 = n;
+    let st2: i64 = 0;
+    while st2 == 0 {
+        if e <= s { st2 = 1; } else {
+            if is_space(load8(b + e - 1)) == 1 { e = e - 1; } else { st2 = 1; }
+        }
+    }
+    let i: i64 = 0;
+    while s + i < e { store8(b + i, load8(b + s + i)); i = i + 1; }
+    store8(b + i, 0);
+    return b;
+}
+
+fn enable_core(name: i64, spec: i64, now: i64) -> i64 {
+    # 注意：lib/str.mo 的 strchr 返回的是**偏移**，不是地址
+    let p1: i64 = strchr(spec, 124);
+    if p1 < 0 { print("规格必须是三段：程序 | 策略 | 延迟\n"); return 1; }
+    let p2r: i64 = strchr(spec + p1 + 1, 124);
+    if p2r < 0 { print("规格必须是三段：程序 | 策略 | 延迟\n"); return 1; }
+    let p2: i64 = p1 + 1 + p2r;
+    let n1: i64 = p1;
+    if n1 >= 155 { print("第一段太长\n"); return 1; }
+    let i: i64 = 0;
+    while i < n1 { store8(&T1 + i, load8(spec + i)); i = i + 1; }
+    store8(&T1 + n1, 0);
+    let n2: i64 = p2 - (p1 + 1);
+    if n2 >= 155 { print("第二段太长\n"); return 1; }
+    i = 0;
+    while i < n2 { store8(&T2 + i, load8(spec + p1 + 1 + i)); i = i + 1; }
+    store8(&T2 + n2, 0);
+    let e3: i64 = strlen(spec) - (p2 + 1);
+    if e3 >= 155 { print("第三段太长\n"); return 1; }
+    i = 0;
+    while i <= e3 { store8(&T3 + i, load8(spec + p2 + 1 + i)); i = i + 1; }
+    let q1: i64 = trimbuf(&T1);
+    let q2: i64 = trimbuf(&T2);
+    let q3: i64 = trimbuf(&T3);
+    if load8(q1) == 0 { print("第一段（程序）不能为空\n"); return 1; }
+    if pol_ok(q2) != 1 { print("第二段策略只能是 always / onfail / never（现在是「"); print(q2); print("」）\n"); return 1; }
+    if num_ok(q3) != 1 { print("第三段延迟必须是非负整数毫秒（现在是「"); print(q3); print("」）\n"); return 1; }
+    let dly: i64 = q3;
+    if load8(dly) == 0 { strcpy(&T3, "0"); }
+    let dp: [96] byte = 0;
+    strcpy(&dp, "/etc/motoko/services.d");
+    fs_mkdir_p(&dp);
+    let fp: [160] byte = 0;
+    strcpy(&fp, "/etc/motoko/services.d/");
+    strcat(&fp, name);
+    strcat(&fp, ".conf");
+    let fd: i64 = fopen(&fp, 577, 420);
+    if fd < 0 { print("写入失败："); print(&fp); print("（需要 root 且 /etc 可写）\n"); return 1; }
+    fwrite(fd, q1, strlen(q1));
+    fwrite(fd, " | ", 3);
+    fwrite(fd, q2, strlen(q2));
+    fwrite(fd, " | ", 3);
+    if load8(dly) == 0 { fwrite(fd, "0", 1); } else { fwrite(fd, dly, strlen(dly)); }
+    fwrite(fd, "\n", 1);
+    fclose(fd);
+    print("  规格："); print(q1); print(" | "); print(q2); print(" | ");
+    if load8(dly) == 0 { print("0"); } else { print(dly); }
+    print_nl();
+    print("已启用 "); print(name); print("："); print(&fp); print_nl();
+    if now == 1 {
+        let ip: i64 = init_pid();
+        if ip > 0 { if is_alive(ip) == 1 { kkill(ip, 1); print("  已通知 init(pid "); print_i64(ip); print(") 增量重载\n"); } else { print("  init 未运行；下次启动会自动包含该服务\n"); } }
+        else { print("  init 未运行；下次启动会自动包含该服务\n"); }
+    } else {
+        print("  生效：motoko init reload（或加 --now 立即生效）\n");
+    }
+    return 0;
+}
+
+fn cmd_init_disable(name: i64, now: i64) -> i64 {
+    let fp: [160] byte = 0;
+    strcpy(&fp, "/etc/motoko/services.d/");
+    strcat(&fp, name);
+    strcat(&fp, ".conf");
+    if fs_file_exists(&fp) != 1 { print("没有这个服务："); print(&fp); print_nl(); return 1; }
+    fs_rm(&fp);
+    if now == 1 {
+        let ip: i64 = init_pid();
+        if ip > 0 { if is_alive(ip) == 1 { kkill(ip, 1); print("已停用 "); print(name); print(" 并通知 init 增量重载（运行中的会被停掉）\n"); return 0; } }
+    }
+    print("已停用 "); print(name); print("（若在运行，motoko init reload 后消失）\n");
+    return 0;
+}
+
 fn usage() -> i64 {
-    print("用法：motoko <info|version|service>\n");
+    print("用法：motoko <info|version|service|init|boot|doctor>\n");
+    print("  init status|reload|stop|restart [名|序号...]|list|enable <名> <规格>|disable <名>|logs <名|序号> [行]\n");
     return 0;
 }
 
@@ -392,5 +831,33 @@ fn main() -> i64 {
     if strcmp(argv(1), "info") == 0 { return cmd_info(); }
     if strcmp(argv(1), "version") == 0 { return cmd_version(); }
     if strcmp(argv(1), "service") == 0 || strcmp(argv(1), "svc") == 0 { return cmd_service(); }
+    if strcmp(argv(1), "boot") == 0 { return cmd_boot(); }
+    if strcmp(argv(1), "init") == 0 {
+        if argc() < 3 { return cmd_init_status(); }
+        if strcmp(argv(2), "status") == 0 { return cmd_init_status(); }
+        if strcmp(argv(2), "reload") == 0 { return cmd_init_reload(); }
+        if strcmp(argv(2), "stop") == 0 { return cmd_init_stop(); }
+        if strcmp(argv(2), "restart") == 0 { return cmd_init_restart(argc()); }
+        if strcmp(argv(2), "list") == 0 { return cmd_init_list(); }
+        if strcmp(argv(2), "enable") == 0 {
+            if argc() < 5 { print("用法：motoko init enable <名> \"命令 | 策略 | 延迟\" [--now]\n"); return 1; }
+            let nw: i64 = 0;
+            if argc() > 5 { if strcmp(argv(5), "--now") == 0 { nw = 1; } }
+            return enable_core(argv(3), argv(4), nw);
+        }
+        if strcmp(argv(2), "disable") == 0 {
+            if argc() < 4 { print("用法：motoko init disable <名> [--now]\n"); return 1; }
+            let nw2: i64 = 0;
+            if argc() > 4 { if strcmp(argv(4), "--now") == 0 { nw2 = 1; } }
+            return cmd_init_disable(argv(3), nw2);
+        }
+        if strcmp(argv(2), "logs") == 0 {
+            if argc() < 4 { print("用法：motoko init logs <名|序号> [行数]\n"); return 1; }
+            let ln: i64 = 20;
+            if argc() > 4 { ln = atoi(argv(4)); if ln <= 0 { ln = 20; } }
+            return cmd_init_logs(argv(3), ln);
+        }
+        return usage();
+    }
     return usage();
 }

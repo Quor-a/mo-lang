@@ -42,14 +42,16 @@ fn usleep(usec: i64) -> i64 {
 # v1.216：usleep_safe —— 栈上独立 timespec（两个 i64 局部取址），并发协程/线程
 # 可同时调用（全局 TS 会互踩：tv_nsec 被写成天文数字 → nanosleep 卡死 60s+，
 # mopkg publish 卡死实锤）。
-var TS2: [16] i64 = 0;   # 4 槽 × 2（tv_sec, tv_nsec）轮转
+var TS2: [8] i64 = 0;   # 4 槽 × 2 个 i64（tv_sec, tv_nsec）轮转
 var TSEQ: i64 = 0;
 fn usleep_safe(usec: i64) -> i64 {
     let slot: i64 = TSEQ % 4;
     TSEQ = TSEQ + 1;
-    store64(&TS2 + slot * 2, usec / 1000000);
-    store64(&TS2 + slot * 2 + 1, (usec % 1000000) * 1000);
-    return syscall(35, &TS2 + slot * 2, 0, 0, 0, 0, 0);
+    # 槽间距是 16 字节（两个 i64）；早期写成 slot*2 是字节偏移，两个槽互相覆盖，
+    # tv_nsec 被写成天文数字 → nanosleep 卡死 60s+。
+    store64(&TS2 + slot * 16, usec / 1000000);
+    store64(&TS2 + slot * 16 + 8, (usec % 1000000) * 1000);
+    return syscall(35, &TS2 + slot * 16, 0, 0, 0, 0, 0);
 }
 
 # ---- 封装 ----
