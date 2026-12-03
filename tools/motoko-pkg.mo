@@ -20,6 +20,7 @@ var OUT: [16384] byte = 0;
 var LN: [2048] byte = 0;
 var F1: [1024] byte = 0;
 var F2: [1024] byte = 0;
+var F3: [256] byte = 0;
 
 fn pj(dst: i64, a: i64, b: i64) -> i64 {
     let i: i64 = 0;
@@ -41,6 +42,25 @@ fn dbpath() -> i64 {
     return &DBP;
 }
 
+# 从最深一层起删空目录（遇到非空或失败就停）
+fn clean_dirs(rel: i64) -> i64 {
+    let l: i64 = 0;
+    while load8(rel + l) != 0 { l = l + 1; }
+    let k: i64 = l - 1;
+    let run: i64 = 1;
+    while run == 1 && k > 0 {
+        if load8(rel + k) == 47 {
+            let t: i64 = 0;
+            while t < k { store8(&F3 + t, load8(rel + t)); t = t + 1; }
+            store8(&F3 + t, 0);
+            pj3(&F2, &ROOT, "/", &F3);
+            if syscall(84, &F2, 512, 0, 0, 0, 0) < 0 { run = 0; }
+        }
+        k = k - 1;
+    }
+    return 0;
+}
+
 # 把文件清单里的相对路径删掉（'|' 分隔）
 fn rm_files(files: i64) -> i64 {
     let p: i64 = 0;
@@ -51,7 +71,7 @@ fn rm_files(files: i64) -> i64 {
                 memcpy(&F1, files + st, p - st);
                 store8(&F1 + (p - st), 0);
                 pj3(&F2, &ROOT, "/", &F1);
-                fs_rm(&F2);
+                fs_rm(&F2); clean_dirs(&F1); clean_dirs(&F1);
             }
             if load8(files + p) == 0 { break; }
             st = p + 1;
@@ -74,12 +94,28 @@ fn cmd_list() -> i64 {
         let e: i64 = i;
         if e > s {
             print("  ");
-            let k: i64 = s;
-            while k < e {
-                let c: i64 = load8(&DBF + k);
-                if c == 9 { print("  "); } else { store8(&LN, c); store8(&LN + 1, 0); print(&LN); }
-                k = k + 1;
+            let p: i64 = 0;
+            let t: i64 = 0;
+            let nf: i64 = 1;
+            while s + p < e && t < 2 {
+                let c: i64 = load8(&DBF + s + p);
+                if c == 9 {
+                    t = t + 1;
+                    print("  ");
+                } else if t == 1 {
+                    store8(&LN, c); store8(&LN + 1, 0); print(&LN);
+                } else if t < 1 {
+                    store8(&LN, c); store8(&LN + 1, 0); print(&LN);
+                }
+                p = p + 1;
             }
+            while s + p < e {
+                if load8(&DBF + s + p) == 124 { nf = nf + 1; }
+                p = p + 1;
+            }
+            print("  ");
+            print_i64(nf);
+            print(" 个文件");
             print_nl();
         }
         i = i + 1;
@@ -124,7 +160,7 @@ fn cmd_remove(name: i64) -> i64 {
                         memcpy(&F1, &DBF + fs2, fp - fs2);
                         store8(&F1 + (fp - fs2), 0);
                         pj3(&F2, &ROOT, "/", &F1);
-                        fs_rm(&F2);
+                        fs_rm(&F2); clean_dirs(&F1);
                         fs2 = fp + 1;
                     }
                     fp = fp + 1;
@@ -133,7 +169,7 @@ fn cmd_remove(name: i64) -> i64 {
                     memcpy(&F1, &DBF + fs2, e - fs2);
                     store8(&F1 + (e - fs2), 0);
                     pj3(&F2, &ROOT, "/", &F1);
-                    fs_rm(&F2);
+                    fs_rm(&F2); clean_dirs(&F1);
                 }
             }
         } else {
@@ -498,27 +534,319 @@ fn cmd_install(spec: i64) -> i64 {
 }
 
 
+# ── v2：search / info / files / owner / verify（仍纯 syscall，不 fork）──
+
+fn lower_c(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+fn s_has(s: i64, q: i64) -> i64 {
+    let sl: i64 = 0;
+    while load8(s + sl) != 0 { sl = sl + 1; }
+    let ql: i64 = 0;
+    while load8(q + ql) != 0 { ql = ql + 1; }
+    if ql == 0 { return 1; }
+    let i: i64 = 0;
+    while i + ql <= sl {
+        let k: i64 = 0;
+        let ok: i64 = 1;
+        while k < ql {
+            if lower_c(load8(s + i + k)) != lower_c(load8(q + k)) { ok = 0; k = ql; } else { k = k + 1; }
+        }
+        if ok == 1 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn fn_base(nn: i64, out: i64) -> i64 {
+    let l: i64 = 0;
+    while load8(nn + l) != 0 { l = l + 1; }
+    if l < 5 { return 0; }
+    memcpy(out, nn, l - 4);
+    store8(out + (l - 4), 0);
+    return l - 4;
+}
+
+fn split_name(base: i64, name: i64, ver: i64) -> i64 {
+    let l: i64 = 0;
+    while load8(base + l) != 0 { l = l + 1; }
+    let k: i64 = l - 1;
+    let cut: i64 = 0 - 1;
+    while k > 0 {
+        if load8(base + k) == 45 && load8(base + k + 1) >= 48 && load8(base + k + 1) <= 57 {
+            cut = k;
+            k = 0;
+        } else {
+            k = k - 1;
+        }
+    }
+    if cut < 0 {
+        memcpy(name, base, l);
+        store8(name + l, 0);
+        store8(ver, 0);
+        return 0;
+    }
+    memcpy(name, base, cut);
+    store8(name + cut, 0);
+    memcpy(ver, base + cut + 1, l - cut - 1);
+    store8(ver + (l - cut - 1), 0);
+    return 1;
+}
+
+fn db_find(name: i64, out: i64) -> i64 {
+    let n: i64 = read_file(dbpath(), &DBF, 16383);
+    if n <= 0 { return 0; }
+    let nl: i64 = 0;
+    while load8(name + nl) != 0 { nl = nl + 1; }
+    let i: i64 = 0;
+    while i < n {
+        let s: i64 = i;
+        while i < n && load8(&DBF + i) != 10 { i = i + 1; }
+        let e: i64 = i;
+        if e - s > nl && load8(&DBF + s + nl) == 9 {
+            let k: i64 = 0;
+            let ok: i64 = 1;
+            while k < nl {
+                if load8(&DBF + s + k) != load8(name + k) { ok = 0; k = nl; } else { k = k + 1; }
+            }
+            if ok == 1 {
+                memcpy(out, &DBF + s, e - s);
+                store8(out + (e - s), 0);
+                return 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn cmd_search(q: i64) -> i64 {
+    let rd: [1024] byte = 0;
+    pj3(&rd, &ROOT, "/usr/lib/motoko/repo", "");
+    if dir_open(&rd) < 0 { print("仓库为空\n"); return 0; }
+    let nn: [128] byte = 0;
+    let hits: i64 = 0;
+    while dir_next(&nn, 0) == 1 {
+        if is_mpk(&nn) == 1 {
+            let b: [128] byte = 0;
+            fn_base(&nn, &b);
+            if s_has(&b, q) == 1 {
+                let nm: [128] byte = 0;
+                let vr: [64] byte = 0;
+                split_name(&b, &nm, &vr);
+                let row: [2048] byte = 0;
+                print("  ");
+                print(&nm);
+                print("  ");
+                print(&vr);
+                if db_find(&nm, &row) == 1 { print("  [已装]"); }
+                print_nl();
+                hits = hits + 1;
+            }
+        }
+    }
+    dir_close();
+    if hits == 0 { print("（没有匹配的包）\n"); }
+    return 0;
+}
+
+fn cmd_files(name: i64) -> i64 {
+    let row: [2048] byte = 0;
+    if db_find(name, &row) == 0 { print("未安装："); print(name); print_nl(); return 1; }
+    # 跳过 name<TAB>ver<TAB>
+    let p: i64 = 0;
+    let t: i64 = 0;
+    while load8(&row + p) != 0 && t < 2 {
+        if load8(&row + p) == 9 { t = t + 1; }
+        p = p + 1;
+    }
+    while load8(&row + p) != 0 {
+        let c: i64 = load8(&row + p);
+        if c == 124 { print_nl(); } else { store8(&LN, c); store8(&LN + 1, 0); print(&LN); }
+        p = p + 1;
+    }
+    print_nl();
+    return 0;
+}
+
+fn cmd_owner(pt: i64) -> i64 {
+    let want: [1024] byte = 0;
+    if load8(pt) == 47 { memcpy(&want, pt + 1, 1023); store8(&want + 1023, 0); } else { pj(&want, pt, ""); }
+    let n: i64 = read_file(dbpath(), &DBF, 16383);
+    if n <= 0 { print("（没有已安装的原生包）\n"); return 0; }
+    let i: i64 = 0;
+    while i < n {
+        let s: i64 = i;
+        while i < n && load8(&DBF + i) != 10 { i = i + 1; }
+        let e: i64 = i;
+        let p: i64 = 0;
+        let t: i64 = 0;
+        while load8(&DBF + s + p) != 0 && s + p < e && t < 2 {
+            if load8(&DBF + s + p) == 9 { t = t + 1; }
+            p = p + 1;
+        }
+        while s + p < e {
+            let fs0: i64 = s + p;
+            let fe: i64 = fs0;
+            while fe < e && load8(&DBF + fe) != 124 { fe = fe + 1; }
+            let l: i64 = fe - fs0;
+            let wl: i64 = 0;
+            while load8(&want + wl) != 0 { wl = wl + 1; }
+            if l == wl {
+                let k: i64 = 0;
+                let ok: i64 = 1;
+                while k < l {
+                    if load8(&DBF + fs0 + k) != load8(&want + k) { ok = 0; k = l; } else { k = k + 1; }
+                }
+                if ok == 1 {
+                    let m: i64 = 0;
+                    print("  ");
+                    while load8(&DBF + s + m) != 0 && load8(&DBF + s + m) != 9 { store8(&LN, load8(&DBF + s + m)); store8(&LN + 1, 0); print(&LN); m = m + 1; }
+                    print("  ");
+                    let m2: i64 = m + 1;
+                    while load8(&DBF + s + m2) != 0 && load8(&DBF + s + m2) != 9 { store8(&LN, load8(&DBF + s + m2)); store8(&LN + 1, 0); print(&LN); m2 = m2 + 1; }
+                    print_nl();
+                }
+            }
+            p = fe - s + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn cmd_verify() -> i64 {
+    let n: i64 = read_file(dbpath(), &DBF, 16383);
+    if n <= 0 { print("（没有已安装的原生包）\n"); return 0; }
+    let tot: i64 = 0;
+    let miss: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        let s: i64 = i;
+        while i < n && load8(&DBF + i) != 10 { i = i + 1; }
+        let e: i64 = i;
+        let p: i64 = 0;
+        let t: i64 = 0;
+        while s + p < e && t < 2 {
+            if load8(&DBF + s + p) == 9 { t = t + 1; }
+            p = p + 1;
+        }
+        while s + p < e {
+            let fs0: i64 = s + p;
+            let fe: i64 = fs0;
+            while fe < e && load8(&DBF + fe) != 124 { fe = fe + 1; }
+            if fe > fs0 {
+                memcpy(&F1, &DBF + fs0, fe - fs0);
+                store8(&F1 + (fe - fs0), 0);
+                pj3(&F2, &ROOT, "/", &F1);
+                tot = tot + 1;
+                if fs_file_exists(&F2) == 0 {
+                    print("  缺失: /");
+                    print(&F1);
+                    print_nl();
+                    miss = miss + 1;
+                }
+            }
+            p = fe - s + 1;
+        }
+        i = i + 1;
+    }
+    print("校验完成：");
+    print_i64(tot);
+    print(" 个文件，缺失 ");
+    print_i64(miss);
+    print(" 个\n");
+    return 0;
+}
+
+fn cmd_info(name: i64) -> i64 {
+    let pre: [256] byte = 0;
+    pj(&pre, name, "-");
+    let abs: [1024] byte = 0;
+    if repo_find(&pre, &abs) == 0 { print("仓库里没有这个包："); print(name); print_nl(); return 1; }
+    let w: [1024] byte = 0;
+    pj3(&w, &ROOT, "/tmp/mpki", "");
+    fs_mkdir_p(&w);
+    let fd: i64 = fopen(&abs, 0, 0);
+    if fd < 0 { print("打不开包文件\n"); return 1; }
+    let mb: [2] byte = 0;
+    fread(fd, &mb, 2);
+    fclose(fd);
+    syscall(80, &w, 0, 0, 0, 0, 0);
+    let t: i64 = 0 - 1;
+    if load8(&mb) == 31 && load8(&mb + 1) == 139 {
+        let ptar: [1024] byte = 0;
+        pj(&ptar, &w, "/p.tar");
+        let g: i64 = gunzip_file(&abs, &ptar);
+        if g < 0 { print("不是有效的 .mpk（gzip 解压失败）\n"); return 1; }
+        t = tar_unpack("p.tar");
+    } else {
+        t = tar_unpack(&abs);
+    }
+    if t < 0 { print("不是有效的 .mpk（tar 解包失败）\n"); return 1; }
+    let mfp: [1024] byte = 0;
+    pj(&mfp, &w, "/manifest");
+    let mf: [4096] byte = 0;
+    let mn: i64 = read_file(&mfp, &mf, 4095);
+    if mn <= 0 { print(".mpk 缺少 manifest\n"); return 1; }
+    print("包文件: ");
+    print(&abs);
+    print_nl();
+    print(&mf);
+    print_nl();
+    rm_tree(&w);
+    syscall(80, "/", 0, 0, 0, 0, 0);
+    return 0;
+}
+
 fn usage() -> i64 {
-    print("用法：motoko-pkg install <包名|文件> | list | available | remove <名字>  [--root R]\n");
+    print("用法：motoko-pkg install <包|文件> | list | available | search <词> | info <包> | files <包> | owner <路径> | verify | remove <包>  [--root R]\n");
     return 0;
 }
 
 fn main() -> i64 {
     let i: i64 = 1;
+    let sub: i64 = 0;
+    let arg: i64 = 0;
     while i < argc() {
-        if strcmp(argv(i), "--root") == 0 && i + 1 < argc() { pj(&ROOT, argv(i + 1), ""); }
-        i = i + 1;
+        if strcmp(argv(i), "--root") == 0 && i + 1 < argc() {
+            pj(&ROOT, argv(i + 1), "");
+            i = i + 2;
+        } else {
+            if sub == 0 { sub = argv(i); }
+            else if arg == 0 { arg = argv(i); }
+            i = i + 1;
+        }
     }
-    if argc() < 2 { return usage(); }
-    if strcmp(argv(1), "install") == 0 {
-        if argc() < 3 { return usage(); }
-        return cmd_install(argv(2));
+    if sub == 0 { return usage(); }
+    if strcmp(sub, "install") == 0 {
+        if arg == 0 { return usage(); }
+        return cmd_install(arg);
     }
-    if strcmp(argv(1), "list") == 0 { return cmd_list(); }
-    if strcmp(argv(1), "available") == 0 { return cmd_available(); }
-    if strcmp(argv(1), "remove") == 0 {
-        if argc() < 3 { return usage(); }
-        return cmd_remove(argv(2));
+    if strcmp(sub, "list") == 0 { return cmd_list(); }
+    if strcmp(sub, "available") == 0 { return cmd_available(); }
+    if strcmp(sub, "search") == 0 {
+        if arg == 0 { return usage(); }
+        return cmd_search(arg);
+    }
+    if strcmp(sub, "info") == 0 {
+        if arg == 0 { return usage(); }
+        return cmd_info(arg);
+    }
+    if strcmp(sub, "files") == 0 {
+        if arg == 0 { return usage(); }
+        return cmd_files(arg);
+    }
+    if strcmp(sub, "owner") == 0 || strcmp(sub, "which") == 0 {
+        if arg == 0 { return usage(); }
+        return cmd_owner(arg);
+    }
+    if strcmp(sub, "verify") == 0 { return cmd_verify(); }
+    if strcmp(sub, "remove") == 0 {
+        if arg == 0 { return usage(); }
+        return cmd_remove(arg);
     }
     return usage();
 }
