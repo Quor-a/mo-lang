@@ -1,28 +1,26 @@
-# mux.mo —— 墨语言终端复用器（motoko-tmux）
+# mux.mo —— 墨语言终端复用器（motoko-mux v2）
 #
-#   mux new <名>      起一个会话（后台守护，pty 里跑 shell）
-#   mux attach <名>   接入会话；Ctrl-b d 分离
+#   mux new <名>      起会话（后台常驻，pty 里跑 shell）
+#   mux attach <名>   接入；Ctrl-b d 分离
 #   mux ls            列会话
 #   mux kill <名>     结束会话
-#   mux run           前台跑一个 pane（调试用）
+#   mux run           前台单 pane（调试）
 #
-# 设计：每个会话是一个常驻进程，持有 pane 的 pty master 和一个 unix socket。
-# 客户端连上后，stdin 转发给 pane，pane 输出写回客户端；分离后会话继续活着。
-# 全部用墨语言 + raw syscall 实现，不依赖 libc 的 forkpty/termios。
+# v2：多窗口（每窗口一个 pane）、底部状态栏、切换时重放最近输出。
+# 全墨语言 + raw syscall，pty 自己开（/dev/ptmx + TIOCSPTLCK/TIOCGPTN）。
 
 import "io.mo";
 import "fs.mo";
 import "str.mo";
 import "dir.mo";
 
-# ---------------- 系统调用号（x86_64；mo2x 的 mo_sys_arch 会按架构改写）
 var SN_READ: i64 = 0;
 var SN_WRITE: i64 = 1;
 var SN_OPEN: i64 = 2;
 var SN_CLOSE: i64 = 3;
 var SN_IOCTL: i64 = 16;
-var SN_STAT: i64 = 4;
 var SN_NANOSLEEP: i64 = 35;
+var SN_GETPID: i64 = 39;
 var SN_SOCKET: i64 = 41;
 var SN_CONNECT: i64 = 42;
 var SN_ACCEPT: i64 = 43;
@@ -38,7 +36,6 @@ var SN_DUP2: i64 = 33;
 var SN_EXIT: i64 = 60;
 
 var O_RDWR: i64 = 2;
-var O_NOCTTY: i64 = 256;
 var O_NONBLOCK: i64 = 2048;
 var F_SETFL: i64 = 4;
 
@@ -47,20 +44,26 @@ var TCSETS: i64 = 21506;
 var TIOCSPTLCK: i64 = 1074025521;
 var TIOCGPTN: i64 = 2147767344;
 var TIOCSCTTY: i64 = 21518;
-var TIOCSWINSZ: i64 = 1074291031;
+var TIOCGWINSZ: i64 = 21523;
 
 var AF_UNIX: i64 = 1;
 var SOCK_STREAM: i64 = 1;
+var RS: i64 = 30;
 
-# ---------------- 全局缓冲（避免局部大数组：moc 原生后端会段错误）
-var GB: [8192] byte = 0;      # 通用读缓冲
-var GB2: [512] byte = 0;      # 路径/临时
-var MASTER: [8] i64 = 0;      # pane master fd
-var PANEPID: [8] i64 = 0;     # pane 子进程 pid
-var SESSFD: [8] i64 = 0;      # 会话监听 socket
-var CLIENT: [8] i64 = 0;      # 当前客户端 fd
+var GB: [8192] byte = 0;
+var GB2: [512] byte = 0;
 
-# ---------------- 基础工具
+var PM: [16] i64 = 0;
+var PP: [16] i64 = 0;
+var PL: [16] i64 = 0;
+var PBS: [32768] byte = 0;
+var PCN: [8] i64 = 0;
+var PAC: [8] i64 = 0;
+var SESSNAME: [64] byte = 0;
+
+var MASTER: [8] i64 = 0;
+var PANEPID: [8] i64 = 0;
+
 fn slen(s: i64) -> i64 {
     let i: i64 = 0;
     while load8(s + i) != 0 { i = i + 1; }
@@ -85,11 +88,60 @@ fn cread(fd: i64, buf: i64, n: i64) -> i64 {
 fn cclose(fd: i64) -> i64 { return syscall(SN_CLOSE, fd, 0, 0, 0, 0, 0); }
 
 fn set_nonblock(fd: i64) -> i64 {
-    let fl: i64 = syscall(SN_FCNTL, fd, F_SETFL, O_NONBLOCK, 0, 0, 0);
-    return fl;
+    return syscall(SN_FCNTL, fd, F_SETFL, O_NONBLOCK, 0, 0, 0);
 }
 
-# ---------------- 路径
+fn cat_num(dst: i64, n: i64) -> i64 {
+    let t: [16] byte = 0;
+    utoa(n, &t, 10);
+    strcat(dst, &t);
+    return 0;
+}
+
+fn s_starts(s: i64, pre: i64) -> i64 {
+    let i: i64 = 0;
+    while load8(pre + i) != 0 {
+        if load8(s + i) != load8(pre + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn s_suffix(s: i64, suf: i64) -> i64 {
+    let sl: i64 = 0;
+    while load8(s + sl) != 0 { sl = sl + 1; }
+    let fl: i64 = 0;
+    while load8(suf + fl) != 0 { fl = fl + 1; }
+    if fl > sl { return 0; }
+    let i: i64 = 0;
+    while i < fl {
+        if load8(s + sl - fl + i) != load8(suf + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 取第 idx 个空白分隔字段
+fn tok(s: i64, idx: i64, out: i64) -> i64 {
+    let p: i64 = 0;
+    let t: i64 = 0;
+    let i: i64 = 0;
+    while 1 {
+        let ch: i64 = load8(s + p);
+        if ch == 0 { store8(out + i, 0); return 0; }
+        if ch == 32 {
+            if t == idx { store8(out + i, 0); return 0; }
+            t = t + 1;
+            i = 0;
+            p = p + 1;
+        } else {
+            if t == idx { store8(out + i, ch); i = i + 1; }
+            p = p + 1;
+        }
+    }
+    return 0;
+}
+
 fn mux_path(name: i64, dst: i64) -> i64 {
     strcpy(dst, "/tmp/mux-");
     strcat(dst, name);
@@ -97,7 +149,13 @@ fn mux_path(name: i64, dst: i64) -> i64 {
     return 0;
 }
 
-# ---------------- unix socket
+fn pid_path(name: i64, dst: i64) -> i64 {
+    strcpy(dst, "/tmp/mux-");
+    strcat(dst, name);
+    strcat(dst, ".pid");
+    return 0;
+}
+
 fn unix_socket() -> i64 {
     return syscall(SN_SOCKET, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
 }
@@ -126,7 +184,6 @@ fn un_connect(fd: i64, path: i64) -> i64 {
     return syscall(SN_CONNECT, fd, &a, n, 0, 0, 0);
 }
 
-# ---------------- pty
 fn pty_open(mfd: i64, spath: i64) -> i64 {
     let fd: i64 = syscall(SN_OPEN, "/dev/ptmx", O_RDWR, 0, 0, 0, 0);
     if fd < 0 { return -1; }
@@ -143,9 +200,10 @@ fn pty_open(mfd: i64, spath: i64) -> i64 {
     return 0;
 }
 
-fn spawn_pane(mfd: i64, pidp: i64) -> i64 {
+fn spawn_pane(slot: i64) -> i64 {
     let sp: [128] byte = 0;
-    if pty_open(mfd, &sp) < 0 { print("打开 pty 失败\n"); return -1; }
+    let mp: [8] i64 = 0;
+    if pty_open(&mp, &sp) < 0 { print("打开 pty 失败\n"); return -1; }
     let pid: i64 = syscall(SN_FORK, 0, 0, 0, 0, 0, 0);
     if pid == 0 {
         syscall(SN_SETSID, 0, 0, 0, 0, 0, 0);
@@ -167,24 +225,129 @@ fn spawn_pane(mfd: i64, pidp: i64) -> i64 {
         syscall(SN_EXECVE, "/bin/sh", &av, 0, 0, 0, 0);
         syscall(SN_EXIT, 1, 0, 0, 0, 0, 0);
     }
-    store64(pidp, pid);
-    # 主端设为非阻塞，转发时不卡死
-    set_nonblock(load64(mfd));
+    store64(&PM + slot * 8, load64(&mp));
+    store64(&PP + slot * 8, pid);
+    store64(&PL + slot * 8, 0);
+    set_nonblock(load64(&PM + slot * 8));
     return 0;
 }
 
-# ---------------- 原始终端（客户端用）
+fn buf_append(slot: i64, src: i64, n: i64) -> i64 {
+    let l: i64 = load64(&PL + slot * 8);
+    if l + n > 2048 {
+        l = 1024;
+        let i: i64 = 0;
+        while i < l { store8(&PBS + slot * 2048 + i, load8(&PBS + slot * 2048 + 1024 + i)); i = i + 1; }
+    }
+    let i: i64 = 0;
+    while i < n { store8(&PBS + slot * 2048 + l + i, load8(src + i)); i = i + 1; }
+    store64(&PL + slot * 8, l + n);
+    return 0;
+}
+
+fn emit_status(fd: i64) -> i64 {
+    let b: [160] byte = 0;
+    store8(&b, RS);
+    strcpy(&b + 1, "WIN ");
+    cat_num(&b, load64(&PAC));
+    strcat(&b, " ");
+    cat_num(&b, load64(&PCN));
+    strcat(&b, " ");
+    strcat(&b, &SESSNAME);
+    strcat(&b, "\n");
+    cwrite(fd, &b, slen(&b));
+    return 0;
+}
+
+fn emit_clr(fd: i64) -> i64 {
+    let b: [32] byte = 0;
+    store8(&b, RS);
+    strcpy(&b + 1, "CLR\n");
+    cwrite(fd, &b, slen(&b));
+    return 0;
+}
+
+fn replay_pane(fd: i64, slot: i64) -> i64 {
+    let l: i64 = load64(&PL + slot * 8);
+    if l > 0 { cwrite(fd, &PBS + slot * 2048, l); }
+    return 0;
+}
+
+fn serve(c: i64) -> i64 {
+    emit_clr(c);
+    replay_pane(c, load64(&PAC));
+    emit_status(c);
+    while 1 {
+        let i: i64 = 0;
+        while i < load64(&PCN) {
+            let m: i64 = load64(&PM + i * 8);
+            let n: i64 = cread(m, &GB, 4096);
+            if n > 0 {
+                buf_append(i, &GB, n);
+                if i == load64(&PAC) { cwrite(c, &GB, n); }
+            }
+            i = i + 1;
+        }
+        let k: i64 = cread(c, &GB2, 512);
+        if k == 0 { return 0; }
+        if k > 0 {
+            if load8(&GB2) == RS {
+                let cmd: [64] byte = 0;
+                let j: i64 = 1;
+                let q: i64 = 0;
+                while j < k && load8(&GB2 + j) != 10 { store8(&cmd + q, load8(&GB2 + j)); j = j + 1; q = q + 1; }
+                store8(&cmd + q, 0);
+                if s_starts(&cmd, "SW ") == 1 {
+                    let v: i64 = atoi(&cmd + 3);
+                    if v >= 0 && v < load64(&PCN) {
+                        store64(&PAC, v);
+                        emit_clr(c);
+                        replay_pane(c, v);
+                    }
+                } else if streq(&cmd, "NEW") == 1 {
+                    if load64(&PCN) < 16 {
+                        spawn_pane(load64(&PCN));
+                        store64(&PAC, load64(&PCN));
+                        store64(&PCN, load64(&PCN) + 1);
+                        emit_clr(c);
+                    }
+                } else if streq(&cmd, "CLOSE") == 1 {
+                    let a: i64 = load64(&PAC);
+                    if load64(&PCN) > 1 {
+                        syscall(SN_KILL, load64(&PP + a * 8), 15, 0, 0, 0, 0);
+                        store64(&PCN, load64(&PCN) - 1);
+                        store64(&PAC, 0);
+                        emit_clr(c);
+                    }
+                }
+                emit_status(c);
+            } else {
+                cwrite(load64(&PM + load64(&PAC) * 8), &GB2, k);
+            }
+        }
+        sleep_ms(2);
+    }
+    return 0;
+}
+
+fn session_loop(lfd: i64) -> i64 {
+    while 1 {
+        let c: i64 = syscall(SN_ACCEPT, lfd, 0, 0, 0, 0, 0);
+        if c < 0 { sleep_ms(20); continue; }
+        serve(c);
+        cclose(c);
+    }
+    return 0;
+}
+
 fn term_raw(fd: i64, save: i64) -> i64 {
     let t: [64] byte = 0;
     let r: i64 = syscall(SN_IOCTL, fd, TCGETS, &t, 0, 0, 0);
     if r < 0 { return -1; }
     let i: i64 = 0;
     while i < 64 { store8(save + i, load8(&t + i)); i = i + 1; }
-    # lflag: 清 ICANON(0x2) | ECHO(0x8) | ISIG(0x1) | ECHOE 等低字节
     store8(&t + 12, load8(&t + 12) & 240);
-    # iflag: 清 IXON(0x400) —— 第 2 字节 bit2
     store8(&t + 1, load8(&t + 1) & 251);
-    # oflag: 清 OPOST(0x1)
     store8(&t + 4, load8(&t + 4) & 254);
     syscall(SN_IOCTL, fd, TCSETS, &t, 0, 0, 0);
     return 0;
@@ -194,61 +357,118 @@ fn term_restore(fd: i64, save: i64) -> i64 {
     return syscall(SN_IOCTL, fd, TCSETS, save, 0, 0, 0);
 }
 
-# ---------------- 转发：客户端 <-> pane
-fn serve(client_fd: i64) -> i64 {
-    let m: i64 = load64(&MASTER);
-    if m <= 0 { return -1; }
+var WIN_ACT: [8] i64 = 0;
+var WIN_CNT: [8] i64 = 0;
+var WIN_NAME: [64] byte = 0;
+
+fn draw_status() -> i64 {
+    let ws: [8] i64 = 0;
+    syscall(SN_IOCTL, 1, TIOCGWINSZ, &ws, 0, 0, 0);
+    let rows: i64 = load8(&ws) + (load8(&ws + 1) << 8);
+    if rows == 0 { rows = 24; }
+    let b: [256] byte = 0;
+    strcpy(&b, "\x1b7\x1b[");
+    cat_num(&b, rows);
+    strcat(&b, ";1H\x1b[0m\x1b[7m");
+    strcat(&b, " mux ");
+    strcat(&b, &WIN_NAME);
+    strcat(&b, " | win ");
+    cat_num(&b, load64(&WIN_ACT) + 1);
+    strcat(&b, "/");
+    cat_num(&b, load64(&WIN_CNT));
+    strcat(&b, " | ^b c n p & d ");
+    strcat(&b, "\x1b[0m\x1b8");
+    cwrite(1, &b, slen(&b));
+    return 0;
+}
+
+fn handle_ctrl(fd: i64, ch: i64) -> i64 {
+    if ch == 100 { return 1; }
+    let b: [32] byte = 0;
+    if ch == 99 { store8(&b, RS); strcpy(&b + 1, "NEW\n"); cwrite(fd, &b, slen(&b)); }
+    if ch == 38 { store8(&b, RS); strcpy(&b + 1, "CLOSE\n"); cwrite(fd, &b, slen(&b)); }
+    if ch == 110 {
+        let nx: i64 = (load64(&WIN_ACT) + 1) % load64(&WIN_CNT);
+        store8(&b, RS); strcpy(&b + 1, "SW "); cat_num(&b, nx); strcat(&b, "\n");
+        cwrite(fd, &b, slen(&b));
+    }
+    if ch == 112 {
+        let pv: i64 = (load64(&WIN_ACT) + load64(&WIN_CNT) - 1) % load64(&WIN_CNT);
+        store8(&b, RS); strcpy(&b + 1, "SW "); cat_num(&b, pv); strcat(&b, "\n");
+        cwrite(fd, &b, slen(&b));
+    }
+    return 0;
+}
+
+fn cmd_attach(name: i64) -> i64 {
+    let sp: [128] byte = 0;
+    mux_path(name, &sp);
+    let fd: i64 = unix_socket();
+    if fd < 0 { return 1; }
+    if un_connect(fd, &sp) < 0 { print("没有这个会话："); print(name); print("\n"); return 1; }
+    let sv: [64] byte = 0;
+    term_raw(0, &sv);
+    set_nonblock(0);
+    set_nonblock(fd);
     let prefix: i64 = 0;
     while 1 {
-        # pane 输出 → 客户端
-        let n: i64 = cread(m, &GB, 4096);
+        let n: i64 = cread(fd, &GB, 4096);
         if n > 0 {
-            cwrite(client_fd, &GB, n);
+            let i: i64 = 0;
+            while i < n {
+                if load8(&GB + i) == RS {
+                    let j: i64 = i + 1;
+                    while j < n && load8(&GB + j) != 10 { j = j + 1; }
+                    let cmd: [64] byte = 0;
+                    let q: i64 = 0;
+                    while i + 1 + q < j { store8(&cmd + q, load8(&GB + i + 1 + q)); q = q + 1; }
+                    store8(&cmd + q, 0);
+                    if s_starts(&cmd, "WIN ") == 1 {
+                        let f: [16] byte = 0;
+                        let f2: [16] byte = 0;
+                        let f3: [64] byte = 0;
+                        tok(&cmd + 4, 0, &f);
+                        tok(&cmd + 4, 1, &f2);
+                        tok(&cmd + 4, 2, &f3);
+                        store64(&WIN_ACT, atoi(&f));
+                        store64(&WIN_CNT, atoi(&f2));
+                        strcpy(&WIN_NAME, &f3);
+                        draw_status();
+                    } else if streq(&cmd, "CLR") == 1 {
+                        cwrite(1, "\x1b[2J\x1b[H", 7);
+                    }
+                    i = j + 1;
+                } else {
+                    let one: [1] byte = 0;
+                    store8(&one, load8(&GB + i));
+                    cwrite(1, &one, 1);
+                    i = i + 1;
+                }
+            }
         }
-        # 客户端输入 → pane
-        let k: i64 = cread(client_fd, &GB, 2048);
-        if k == 0 { return 0; }     # 客户端断开
+        if n == 0 { break; }
+        let k: i64 = cread(0, &GB2, 256);
         if k > 0 {
             let i: i64 = 0;
             while i < k {
-                let c: i64 = load8(&GB + i);
+                let ch: i64 = load8(&GB2 + i);
                 if prefix == 1 {
                     prefix = 0;
-                    if c == 100 { return 0; }   # Ctrl-b d：分离
-                    if c == 99 {                  # Ctrl-b c：清屏
-                        cwrite(client_fd, "\x1b[2J\x1b[H", 7);
-                    }
-                } else if c == 2 {
+                    let rc: i64 = handle_ctrl(fd, ch);
+                    if rc == 1 { cwrite(1, "\x1b[2J\x1b[H", 7); term_restore(0, &sv); print("[已分离]\n"); return 0; }
+                } else if ch == 2 {
                     prefix = 1;
                 } else {
                     let one: [1] byte = 0;
-                    store8(&one, c);
-                    cwrite(m, &one, 1);
+                    store8(&one, ch);
+                    cwrite(fd, &one, 1);
                 }
                 i = i + 1;
             }
         }
         sleep_ms(2);
     }
-    return 0;
-}
-
-# ---------------- 会话主循环
-fn session_loop(lfd: i64) -> i64 {
-    while 1 {
-        let c: i64 = syscall(SN_ACCEPT, lfd, 0, 0, 0, 0, 0);
-        if c < 0 { sleep_ms(20); continue; }
-        if load64(&PANEPID) == 0 { spawn_pane(&MASTER, &PANEPID); }
-        serve(c);
-        cclose(c);
-    }
-    return 0;
-}
-
-fn pid_path(name: i64, dst: i64) -> i64 {
-    strcpy(dst, "/tmp/mux-");
-    strcat(dst, name);
-    strcat(dst, ".pid");
+    term_restore(0, &sv);
     return 0;
 }
 
@@ -285,9 +505,10 @@ fn cmd_new(name: i64) -> i64 {
     if fd < 0 { print("socket 失败\n"); return 1; }
     if un_bind(fd, &sp) < 0 { print("bind 失败\n"); return 1; }
     syscall(SN_LISTEN, fd, 4, 0, 0, 0, 0);
-    store64(&SESSFD, fd);
-    # 会话先起一个 pane，保证 attach 时已有 shell
-    spawn_pane(&MASTER, &PANEPID);
+    strcpy(&SESSNAME, name);
+    spawn_pane(0);
+    store64(&PCN, 1);
+    store64(&PAC, 0);
     let pid: i64 = syscall(SN_FORK, 0, 0, 0, 0, 0, 0);
     if pid > 0 {
         print("会话 ");
@@ -295,68 +516,12 @@ fn cmd_new(name: i64) -> i64 {
         print(" 已启动\n");
         return 0;
     }
-    # session 子进程切断继承的 stdio，否则调用方（脚本/管道）会等不到 EOF
     syscall(SN_SETSID, 0, 0, 0, 0, 0, 0);
     cclose(1);
     cclose(2);
-    write_pid_file(name, syscall(39, 0, 0, 0, 0, 0, 0));
+    write_pid_file(name, syscall(SN_GETPID, 0, 0, 0, 0, 0, 0));
     session_loop(fd);
     return 0;
-}
-
-fn cmd_attach(name: i64) -> i64 {
-    let sp: [128] byte = 0;
-    mux_path(name, &sp);
-    let fd: i64 = unix_socket();
-    if fd < 0 { return 1; }
-    if un_connect(fd, &sp) < 0 { print("没有这个会话："); print(name); print("\n"); return 1; }
-    let sv: [64] byte = 0;
-    term_raw(0, &sv);
-    set_nonblock(0);
-    set_nonblock(fd);
-    while 1 {
-        let n: i64 = cread(fd, &GB, 4096);
-        if n > 0 { cwrite(1, &GB, n); }
-        if n == 0 { break; }
-        let k: i64 = cread(0, &GB2, 512);
-        if k > 0 {
-            let i: i64 = 0;
-            while i < k {
-                let c: i64 = load8(&GB2 + i);
-                let one: [1] byte = 0;
-                store8(&one, c);
-                cwrite(fd, &one, 1);
-                i = i + 1;
-            }
-        }
-        sleep_ms(2);
-    }
-    term_restore(0, &sv);
-    print("\n[已分离]\n");
-    return 0;
-}
-
-fn s_prefix(s: i64, pre: i64) -> i64 {
-    let i: i64 = 0;
-    while load8(pre + i) != 0 {
-        if load8(s + i) != load8(pre + i) { return 0; }
-        i = i + 1;
-    }
-    return 1;
-}
-
-fn s_suffix(s: i64, suf: i64) -> i64 {
-    let sl: i64 = 0;
-    while load8(s + sl) != 0 { sl = sl + 1; }
-    let fl: i64 = 0;
-    while load8(suf + fl) != 0 { fl = fl + 1; }
-    if fl > sl { return 0; }
-    let i: i64 = 0;
-    while i < fl {
-        if load8(s + sl - fl + i) != load8(suf + i) { return 0; }
-        i = i + 1;
-    }
-    return 1;
 }
 
 fn cmd_ls() -> i64 {
@@ -366,9 +531,7 @@ fn cmd_ls() -> i64 {
     let nn: [128] byte = 0;
     print("会话：\n");
     while dir_next(&nn, 0) == 1 {
-        if s_prefix(&nn, "mux-") == 1 && s_suffix(&nn, ".sock") == 1 {
-            print("  "); print(&nn); print("\n");
-        }
+        if s_starts(&nn, "mux-") == 1 && s_suffix(&nn, ".sock") == 1 { print("  "); print(&nn); print("\n"); }
     }
     dir_close();
     return 0;
@@ -390,13 +553,15 @@ fn cmd_kill(name: i64) -> i64 {
 }
 
 fn cmd_run() -> i64 {
-    spawn_pane(&MASTER, &PANEPID);
+    spawn_pane(0);
+    store64(&PCN, 1);
+    store64(&PAC, 0);
     set_nonblock(0);
     while 1 {
-        let n: i64 = cread(load64(&MASTER), &GB, 4096);
+        let n: i64 = cread(load64(&PM), &GB, 4096);
         if n > 0 { cwrite(1, &GB, n); }
-        let k: i64 = cread(0, &GB2, 512);
-        if k > 0 { cwrite(load64(&MASTER), &GB2, k); }
+        let k: i64 = cread(0, &GB2, 256);
+        if k > 0 { cwrite(load64(&PM), &GB2, k); }
         sleep_ms(2);
     }
     return 0;
