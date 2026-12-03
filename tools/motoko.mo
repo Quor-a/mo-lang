@@ -341,6 +341,14 @@ fn cmd_version() -> i64 {
     print("Motoko LTS ");
     if conf_get("/etc/motoko/motoko.conf", "MOTOKO_VERSION") == 1 { print(&K); }
     if proc_arch() == 1 { print(" ("); print(&K); print(")\n"); }
+    # rootfs 实际打包版本由 build/pack-rootfs.sh 写进 /etc/motoko-version
+    if doc_kv("/etc/motoko-version", "ROOTFS_VERSION", &DOCW) > 0 {
+        print("rootfs 版本: "); print(&DOCW);
+        if doc_kv("/etc/motoko-version", "BUILT_AT", &DOCW) > 0 { print("  构建: "); print(&DOCW); }
+        print_nl();
+    } else {
+        print("rootfs 版本: 未标注（旧镜像或非打包运行）\n");
+    }
     return 0;
 }
 
@@ -2979,9 +2987,277 @@ fn sl_cmd_help() -> i64 {
     return 0;
 }
 
+
+# ---------------------------------------------------------------- 整机入口
+# /usr/bin/motoko 现在是这份二进制的本体：分派、转发、帮助、shell 启动
+# 全部由墨语言完成。旧 bash 入口归档在 docs/legacy/motoko.bash，不再进系统主路径。
+
+var ENVBUF: [16384] byte = 0;
+var ENVSLOT: [8192] byte = 0;
+var ENVARR: [400] i64 = 0;
+var ENVN: i64 = 0;
+var ENVSL: i64 = 0;
+var ENVOK: i64 = 0;
+
+fn env_add(k: i64, v: i64) -> i64 {
+    if v == 0 { return 0; }
+    let o: i64 = ENVSL * 400;
+    let n: i64 = sl_pj(&ENVSLOT + o, k, v);
+    store8(&ENVSLOT + o + n, 0);
+    store64(&ENVARR + ENVN * 8, &ENVSLOT + o);
+    ENVN = ENVN + 1;
+    ENVSL = ENVSL + 1;
+    return 0;
+}
+
+# 子进程继承环境。/proc/self/environ 是 "K=V\0…\0" 整块，可以直接当 envp 用；
+# proot / 容器里读不到时退回 getenv 拼一份能用的最小环境（不能让孩子裸奔）。
+fn env_scan(n: i64, i0: i64) -> i64 {
+    let eq: i64 = 0;
+    let i: i64 = i0;
+    if n > 0 {
+        while i < n { if load8(&ENVBUF + i) == 61 { eq = 1; } i = i + 1; }
+    }
+    return eq;
+}
+
+fn env_inherit() -> i64 {
+    if ENVOK == 1 { return &ENVARR; }
+    let n: i64 = read_file("/proc/self/environ", &ENVBUF, 16000);
+    let i: i64 = 0;
+    let eq: i64 = env_scan(n, 0);
+    if eq == 0 { n = read_file("/proc/1/environ", &ENVBUF, 16000); eq = env_scan(n, 0); }
+    if eq == 1 {
+        store8(&ENVBUF + n, 0);
+        let st: i64 = 0;
+        i = 0;
+        while i <= n && ENVN < 380 {
+            if st == 0 { store64(&ENVARR + ENVN * 8, &ENVBUF + i); ENVN = ENVN + 1; st = 1; }
+            if load8(&ENVBUF + i) == 0 { st = 0; }
+            i = i + 1;
+        }
+    } else {
+        # 两个 /proc/*/environ 都读不到（容器 / 受限 proot）：给一份能干活的最小环境。
+        # 不假装这是完整继承——转发目标只依赖 PATH/HOME/TERM/TMPDIR 这几项。
+        env_add("PATH=", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        env_add("HOME=", "/root");
+        env_add("TERM=", "xterm-256color");
+        env_add("LANG=", "C.UTF-8");
+        env_add("LC_ALL=", "C.UTF-8");
+        env_add("TMPDIR=", "/tmp");
+        env_add("TZ=", "Asia/Shanghai");
+    }
+    store64(&ENVARR + ENVN * 8, 0);
+    ENVOK = 1;
+    return &ENVARR;
+}
+
+# 转发：argv[from..ac) 作为参数传给 path（argv[0] 用 path 本身）
+fn exec_from(path: i64, ac: i64, from: i64) -> i64 {
+    let e: i64 = env_inherit();
+    store64(&KAV, path);
+    let i: i64 = 0;
+    while from + i < ac && i < 30 {
+        store64(&KAV + (i + 1) * 8, argv(from + i));
+        i = i + 1;
+    }
+    store64(&KAV + (i + 1) * 8, 0);
+    syscall(59, path, &KAV, e, 0, 0, 0);
+    eprint("exec 失败（二进制缺失或不可执行）："); eprint(path); eprint_nl();
+    return 127;
+}
+
+fn exec_simple(path: i64) -> i64 {
+    let e: i64 = env_inherit();
+    store64(&KAV, path);
+    store64(&KAV + 8, 0);
+    syscall(59, path, &KAV, e, 0, 0, 0);
+    eprint("exec 失败（二进制缺失或不可执行）："); eprint(path); eprint_nl();
+    return 127;
+}
+
+fn endswith(s: i64, suf: i64) -> i64 {
+    let n: i64 = strlen(s);
+    let m: i64 = strlen(suf);
+    if m == 0 { return 0; }
+    if m > n { return 0; }
+    let i: i64 = 0;
+    while i < m {
+        if load8(s + n - m + i) != load8(suf + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+var HPB: [1024] byte = 0;
+var HPC: [16384] byte = 0;
+
+fn help_topic(t: i64) -> i64 {
+    if strcmp(t, "linux") == 0 { return cmd_linux_help(); }
+    sl_pj(&HPB, "/usr/share/motoko/help/", t);
+    strcat(&HPB, ".txt");
+    let n: i64 = read_file(&HPB, &HPC, 16000);
+    if n > 0 { print(&HPC); return 0; }
+    eprint("未知帮助主题："); eprint(t); eprint_nl();
+    eprint("可选：all pkg compat kernel data selinux shell doctor init linux\n");
+    return 1;
+}
+
+fn cmd_help(ac: i64) -> i64 {
+    if ac < 3 { return help_topic("all"); }
+    if strcmp(argv(2), "full") == 0 { return help_topic("all"); }
+    if strcmp(argv(2), "-a") == 0 { return help_topic("all"); }
+    return help_topic(argv(2));
+}
+
+fn rd_link(p: i64, dst: i64) -> i64 {
+    let r: i64 = syscall(89, p, dst, 500, 0, 0, 0);
+    if r > 0 { store8(dst + r, 0); return r; }
+    return 0 - 1;
+}
+
+fn cmd_shell(ac: i64) -> i64 {
+    if ac >= 3 {
+        if strcmp(argv(2), "bash") == 0 {
+            let e: i64 = env_inherit();
+            store64(&KAV, "-bash");
+            store64(&KAV + 8, "-l");
+            store64(&KAV + 16, 0);
+            syscall(59, "/bin/bash", &KAV, e, 0, 0, 0);
+            eprint("exec 失败：/bin/bash（兼容 shell 未安装）\n");
+            return 127;
+        }
+    }
+    print("\x1b[1mMotoko Shell\x1b[0m\n");
+    print("  默认 shell : msh（Motoko Shell，/usr/bin/msh）\n");
+    print("  /bin/sh    : ");
+    if rd_link("/bin/sh", &HPB) > 0 { print(&HPB); } else { print("（缺链接）"); }
+    print_nl();
+    print("  /bin/bash  : ");
+    if fs_file_exists("/bin/bash") == 1 { print("兼容层（不是系统本体）"); } else { print("未安装"); }
+    print_nl();
+    print("  bash 模式  : motoko shell bash\n");
+    print("  说明       : msh 是系统本体；bash 只作为兼容 shell\n");
+    return 0;
+}
+
+fn init_run_do(svc: i64) -> i64 {
+    if fs_file_exists("/usr/lib/motoko/bin/moinit") != 1 {
+        eprint("moinit 缺失：/usr/lib/motoko/bin/moinit\n"); return 1;
+    }
+    if fs_file_exists(svc) != 1 { print("[init] 服务表不存在，将空闲待命："); print(svc); print_nl(); }
+    print("\x1b[1mMotoko init\x1b[0m（前台）  服务表: "); print(svc); print_nl();
+    let e: i64 = env_inherit();
+    store64(&KAV, "moinit");
+    store64(&KAV + 8, svc);
+    store64(&KAV + 16, 0);
+    syscall(59, "/usr/lib/motoko/bin/moinit", &KAV, e, 0, 0, 0);
+    eprint("exec 失败：/usr/lib/motoko/bin/moinit\n");
+    return 127;
+}
+
+fn cmd_init_run(ac: i64) -> i64 {
+    if ac >= 4 { return init_run_do(argv(3)); }
+    return init_run_do("/etc/motoko/services.conf");
+}
+
+fn init_start_do(svc: i64) -> i64 {
+    let ip: i64 = init_pid();
+    if ip > 0 {
+        if is_alive(ip) == 1 { print("init 已在运行 pid="); print_i64(ip); print_nl(); return 0; }
+    }
+    if fs_file_exists("/usr/lib/motoko/bin/moinit") != 1 {
+        eprint("moinit 缺失：/usr/lib/motoko/bin/moinit\n"); return 1;
+    }
+    if fs_file_exists(svc) != 1 { print("[init] 服务表不存在，将空闲待命："); print(svc); print_nl(); }
+    let e: i64 = env_inherit();
+    store64(&KAV, "moinit");
+    store64(&KAV + 8, "--daemon");
+    store64(&KAV + 16, svc);
+    store64(&KAV + 24, 0);
+    let pid: i64 = syscall(57, 0, 0, 0, 0, 0, 0);
+    if pid == 0 {
+        syscall(59, "/usr/lib/motoko/bin/moinit", &KAV, e, 0, 0, 0);
+        syscall(60, 127, 0, 0, 0, 0, 0);
+    }
+    let w: i64 = 0;
+    while w < 40 {
+        let p2: i64 = init_pid();
+        if p2 > 0 {
+            print("init 已启动 pid="); print_i64(p2); print("  服务表="); print(svc); print_nl();
+            print("  status / reload / stop 分别查看、热重载、优雅停止\n");
+            return 0;
+        }
+        usleep_safe(100000);
+        w = w + 1;
+    }
+    eprint("init 未能写出 init.pid（详见 /var/run/motoko/init.log 或 /tmp/motoko/init.log）\n");
+    return 1;
+}
+
+fn cmd_init_start(ac: i64) -> i64 {
+    if ac >= 4 { return init_start_do(argv(3)); }
+    return init_start_do("/etc/motoko/services.conf");
+}
+
+# deb/apk 走兼容层，其余走原生包管理器
+fn cmd_pkg(ac: i64) -> i64 {
+    if ac >= 3 {
+        if strcmp(argv(2), "deb") == 0 { return exec_from("/usr/lib/motoko/bin/motoko-compat", ac, 2); }
+        if strcmp(argv(2), "apk") == 0 { return exec_from("/usr/lib/motoko/bin/motoko-compat", ac, 2); }
+        if strcmp(argv(2), "install") == 0 && ac >= 4 {
+            if endswith(argv(3), ".deb") == 1 {
+                store64(&KAV, "/usr/lib/motoko/bin/motoko-compat");
+                store64(&KAV + 8, "deb");
+                store64(&KAV + 16, "install");
+                store64(&KAV + 24, argv(3));
+                store64(&KAV + 32, 0);
+                let e1: i64 = env_inherit();
+                syscall(59, "/usr/lib/motoko/bin/motoko-compat", &KAV, e1, 0, 0, 0);
+                eprint("exec 失败：motoko-compat\n");
+                return 127;
+            }
+            if endswith(argv(3), ".apk") == 1 {
+                store64(&KAV, "/usr/lib/motoko/bin/motoko-compat");
+                store64(&KAV + 8, "apk");
+                store64(&KAV + 16, "install");
+                store64(&KAV + 24, argv(3));
+                store64(&KAV + 32, 0);
+                let e2: i64 = env_inherit();
+                syscall(59, "/usr/lib/motoko/bin/motoko-compat", &KAV, e2, 0, 0, 0);
+                eprint("exec 失败：motoko-compat\n");
+                return 127;
+            }
+        }
+    }
+    return exec_from("/usr/lib/motoko/bin/motoko-pkg", ac, 2);
+}
+
+# motoko build <目录> → motoko-pkg build <目录>（build 是 pkg 的子命令）
+fn cmd_build(ac: i64) -> i64 {
+    let e: i64 = env_inherit();
+    store64(&KAV, "/usr/lib/motoko/bin/motoko-pkg");
+    store64(&KAV + 8, "build");
+    let i: i64 = 0;
+    while 2 + i < ac && i < 28 {
+        store64(&KAV + (i + 2) * 8, argv(2 + i));
+        i = i + 1;
+    }
+    store64(&KAV + (i + 2) * 8, 0);
+    syscall(59, "/usr/lib/motoko/bin/motoko-pkg", &KAV, e, 0, 0, 0);
+    eprint("exec 失败：motoko-pkg\n");
+    return 127;
+}
+
+fn cmd_run(ac: i64) -> i64 {
+    if ac < 3 { print("用法：motoko run <静态ELF> [参数...]\n"); return 1; }
+    if sh_is_exec("/usr/bin/mmk") != 1 { d_bad("执行器缺失：/usr/bin/mmk"); return 1; }
+    return k_exec("/usr/bin/mmk", ac, 2);
+}
+
 fn main() -> i64 {
     if heap_ready() == 0 { heap_init(); }
-    if argc() < 2 { return usage(); }
+    if argc() < 2 { return cmd_help(1); }
     if strcmp(argv(1), "info") == 0 { return cmd_info(); }
     if strcmp(argv(1), "version") == 0 { return cmd_version(); }
     if strcmp(argv(1), "service") == 0 || strcmp(argv(1), "svc") == 0 { return cmd_service(); }
@@ -2991,6 +3267,17 @@ fn main() -> i64 {
     if strcmp(argv(1), "kernel") == 0 { return cmd_kernel(argc()); }
     if strcmp(argv(1), "data") == 0 { return cmd_data(argc()); }
     if strcmp(argv(1), "selinux") == 0 { return cmd_selinux(argc()); }
+    if strcmp(argv(1), "help") == 0 { return cmd_help(argc()); }
+    if strcmp(argv(1), "--help") == 0 { return cmd_help(argc()); }
+    if strcmp(argv(1), "-h") == 0 { return cmd_help(argc()); }
+    if strcmp(argv(1), "commands") == 0 { return help_topic("all"); }
+    if strcmp(argv(1), "shell") == 0 { return cmd_shell(argc()); }
+    if strcmp(argv(1), "pkg") == 0 { return cmd_pkg(argc()); }
+    if strcmp(argv(1), "build") == 0 { return cmd_build(argc()); }
+    if strcmp(argv(1), "compat") == 0 { return exec_from("/usr/lib/motoko/bin/motoko-compat", argc(), 2); }
+    if strcmp(argv(1), "mo2x") == 0 { return exec_from("/usr/lib/motoko/bin/mo2x", argc(), 2); }
+    if strcmp(argv(1), "mux") == 0 { return exec_from("/usr/lib/motoko/bin/mux", argc(), 2); }
+    if strcmp(argv(1), "run") == 0 { return cmd_run(argc()); }
     if strcmp(argv(1), "init") == 0 {
         if argc() < 3 { return cmd_init_status(); }
         if strcmp(argv(2), "status") == 0 { return cmd_init_status(); }
@@ -3010,6 +3297,8 @@ fn main() -> i64 {
             if argc() > 4 { if strcmp(argv(4), "--now") == 0 { nw2 = 1; } }
             return cmd_init_disable(argv(3), nw2);
         }
+        if strcmp(argv(2), "run") == 0 { return cmd_init_run(argc()); }
+        if strcmp(argv(2), "start") == 0 { return cmd_init_start(argc()); }
         if strcmp(argv(2), "deps") == 0 { return cmd_init_deps(); }
         if strcmp(argv(2), "logs") == 0 {
             if argc() < 4 { print("用法：motoko init logs <名|序号> [行数]\n"); return 1; }
