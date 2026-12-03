@@ -255,6 +255,37 @@ fn pkg_quoted(s: ptr, out: ptr) -> i64 {
 # ---------------------------------------------------------------- TOML
 
 # 读 TOML 到 PKG_TXT，返回字节数；失败 -1
+# 顶层 key = value（跳过 # 注释与 [section] 行），写 out；找不到返回 -1
+fn pkg_top_field(txt: ptr, key: ptr, out: ptr) -> i64 {
+    let p: i64 = txt;
+    while load8(p) != 0 {
+        let le: i64 = p;
+        while load8(le) != 10 && load8(le) != 0 { le = le + 1; }
+        if le - p < 512 && load8(p) != 35 && load8(p) != 91 {
+            let eq: i64 = strstr(p, key);
+            if eq == 0 {
+                let kp: i64 = p + strlen(key);
+                if load8(kp) == 32 || load8(kp) == 61 {
+                    while load8(kp) == 32 { kp = kp + 1; }
+                    if load8(kp) == 61 {
+                        kp = kp + 1;
+                        while load8(kp) == 32 { kp = kp + 1; }
+                        let ve: i64 = kp;
+                        while load8(ve) != 10 && load8(ve) != 0 { ve = ve + 1; }
+                        memcpy(out, kp, ve - kp);
+                        store8(out + (ve - kp), 0);
+                        return 0;
+                    }
+                }
+            }
+        }
+        if load8(le) == 0 { break; }
+        p = le + 1;
+    }
+    store8(out, 0);
+    return 0 - 1;
+}
+
 fn pkg_load_toml(path: ptr) -> i64 {
     let fd: i64 = syscall(2, path, 0, 0, 0, 0);
     let n: i64 = 0;
@@ -661,6 +692,14 @@ fn pkg_cmd_list() -> i64 {
     if pkg_load_toml(&PKG_TOML) < 0 {
         print("✗ 没有 mo.toml\n");
         return 1;
+    }
+    # 功能2：顶层 name/langs 字段显示（多语言混合包可见）
+    pkg_top_field(&PKG_TXT, "name", &PKG_A);
+    if strlen(&PKG_A) > 0 {
+        print("包 "); print(&PKG_A);
+        pkg_top_field(&PKG_TXT, "langs", &PKG_A);
+        if strlen(&PKG_A) > 0 { print("  langs="); print(&PKG_A); }
+        print_nl();
     }
     n = pkg_dep_names(&PKG_TXT);
     if n == 0 { print("（无依赖）\n"); return 0; }
@@ -2251,25 +2290,60 @@ fn pkg_ignored(name: ptr) -> i64 {
 }
 
 # walk 收集相对名（调用方需已 chdir(dir)），返回个数
+# 功能2（多语言包）：递归目录遍历（显式栈迭代实现）。
+# 为什么不用递归：list_dir 的名字池（DNAME/DNAM_I）每次调用重置复用，
+# 递归时内层调用会覆盖外层还握着的条目指针（实测收出 "mo.toml/web"
+# 这种拼接坏死路径，read_file -2）。迭代遍历每层 list_dir 的结果
+# 只在本层循环内使用，子目录路径立即拷入栈区，互不干扰。
+var PKG_WPATH: [512] byte = 0;
+var PKG_CUR: [512] byte = 0;
+var PKG_DS: [2048] byte = 0;      # 目录栈（路径串区）
+var PKG_DSOFF: [16] i64 = 0;      # 各层路径在 PKG_DS 里的偏移
+var PKG_DSN: i64 = 0;
+
+fn pkg_ds_push(p: i64) -> i64 {
+    if PKG_DSN >= 16 { return 0 - 1; }
+    let off: i64 = PKG_DSOFF[PKG_DSN];
+    strcpy(&PKG_DS + off, p);
+    PKG_DSN = PKG_DSN + 1;
+    if PKG_DSN < 16 { PKG_DSOFF[PKG_DSN] = off + strlen(p) + 1; }
+    return 0;
+}
+
 fn pkg_walk_rel(names: i64, maxn: i64) -> i64 {
+    PKG_DSN = 0;
+    PKG_DSOFF[0] = 0;
+    strcpy(&PKG_DS, ".");
+    PKG_DSN = 1;
+    PKG_DSOFF[1] = 2;
     let sub: [64] i64 = 0;
-    let n: i64 = list_dir(".", &sub, 60);
-    if n < 0 { return 0; }
-    let i: i64 = 0;
-    while i < n {
-        # v1.303:跳过目录、中间 tar、输出 tar.gz(tar_pack 只收普通文件)
-        # v1.305:.moignore 命中跳过;v1.311:统计忽略数
-        if is_dir(sub[i]) == 0 && strstr(sub[i], ".tmp.tar") < 0 && strstr(sub[i], ".tar.gz") < 0 {
-            if pkg_ignored(sub[i]) == 1 {
-                PKG_IGN_NUM = PKG_IGN_NUM + 1;
+    while PKG_DSN > 0 {
+        PKG_DSN = PKG_DSN - 1;
+        strcpy(&PKG_CUR, &PKG_DS + PKG_DSOFF[PKG_DSN]);
+        let n: i64 = list_dir(&PKG_CUR, &sub, 60);
+        if n < 0 { continue; }
+        let i: i64 = 0;
+        while i < n {
+            strcpy(&PKG_WPATH, &PKG_CUR);
+            strcat(&PKG_WPATH, "/");
+            strcat(&PKG_WPATH, sub[i]);
+            if is_dir(&PKG_WPATH) == 1 {
+                if PKG_DSN < 12 { pkg_ds_push(&PKG_WPATH); }
             } else {
-                if PKG_FN < maxn {
-                    PKG_FL[PKG_FN] = pbuf_save(sub[i]);
-                    PKG_FN = PKG_FN + 1;
+                # 跳过隐藏文件、中间 tar、输出 tar.gz；.moignore 按完整相对路径匹配
+                if load8(&PKG_WPATH + 2) != 46 && strstr(&PKG_WPATH, ".tmp.tar") < 0 && strstr(&PKG_WPATH, ".tar.gz") < 0 {
+                    if pkg_ignored(&PKG_WPATH + 2) == 1 {
+                        PKG_IGN_NUM = PKG_IGN_NUM + 1;
+                    } else {
+                        if PKG_FN < maxn {
+                            PKG_FL[PKG_FN] = pbuf_save(&PKG_WPATH + 2);
+                            PKG_FN = PKG_FN + 1;
+                        }
+                    }
                 }
             }
+            i = i + 1;
         }
-        i = i + 1;
     }
     return PKG_FN;
 }

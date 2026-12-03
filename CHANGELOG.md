@@ -11660,3 +11660,14 @@ mo2x uic component DSL 展开 + 版本号规范：
   ③ 子进程 execve envp 不能传 0——空环境 gcc 找不到 cc1
   ④ mo2x C 后端已知缺陷：print(实参为用户 fn 调用的表达式) 未分派 print_i64（内置调用/变量已分派）→ 运行期 SEGV；print_i64 显式可绕，待另立板块修
 - 工具链解析：mo.mod toolbin= 指定，或 cwd bin/moc 相对探测，或 PATH。
+
+## 功能2：多语言混合开发 + 包管理多语言升级（2026-12-03）
+- mobuild 新增 `-t mixed`：一包多语言混合开发。目录约定 src/（墨语言）、native/（C）、py/、scripts/（sh）、web/（js），语言组合按目录自动判定。
+  - mo 部分 mo2x cso → gcc -c → 与 native/*.c 链接成**单一二进制**（C main extern 调墨语言导出 fn），构建后自动冒烟运行。
+  - py/sh/js 收编进包；自动生成 mo.toml（name/version/langs）；调 mopkg pack 产出 mpkg 兼容 .mo.tar.gz。
+  - examples/mixeddemo（mo+c+python+sh+js 五语言）实测：mixed 二进制 C: mo_add(2,3)=5 mo_fib(10)=55 ✓；解包后 python/sh/js 各自运行 ✓。
+- mpkg 升级（lib/mopkg.mo）：
+  - pkg_walk_rel 由平铺一层升级为**递归子目录遍历**（显式栈迭代实现）。坑：list_dir 的 DNAME 名字池每次调用重置复用，递归时内层覆盖外层条目指针（实测收出 "mo.toml/web" 坏路径）——迭代版每层结果只在层内使用。
+  - tar_pack 保留文件 mode（可执行位随包走，解包即执行），stat 失败回落 0644。
+  - pkg list 显示顶层 name/langs（新增 pkg_top_field），多语言包可见。
+- 开发坑（print 分派又一形态）：print(变量) 一律按 i64 分派，持字符串指针的变量须经缓冲 strcpy/strcat 后 print(&buf)。

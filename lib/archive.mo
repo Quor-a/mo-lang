@@ -9,6 +9,7 @@
 # 这是刻意的选择：优先保证「与现有生态互操作」，
 # 而不是自己发明一个压缩格式（那会让产物没人能读）。
 import "fs.mo";
+import "dir.mo";
 import "str.mo";
 import "crypto.mo";
 import "io.mo";
@@ -101,8 +102,11 @@ fn tar_pack(out: i64, files: i64, n: i64) -> i64 {
     while i < n {
         let path: i64 = load64(files + i * 8);
         let sz: i64 = read_file(path, &body, 65536);
-        if sz < 0 { fclose(fd); return -2; }
-        tar_hdr(&hdr, path, sz, 420);
+        if sz < 0 { fclose(fd); fputs("PROBE tar read fail: "); fputs(path); fputs("\n"); return -2; }
+        # 功能2：保留文件 mode（可执行位随包走）；stat 失败回落 0644
+        let fmode: i64 = stat_mode(path);
+        if fmode < 0 { fmode = 420; } else { fmode = fmode & 511; if fmode == 0 { fmode = 420; } }
+        tar_hdr(&hdr, path, sz, fmode);
         fwrite(fd, &hdr, 512);
         if sz > 0 { fwrite(fd, &body, sz); }
         # 数据补齐到 512 的倍数

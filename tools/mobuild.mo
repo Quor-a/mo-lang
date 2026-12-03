@@ -345,6 +345,152 @@ fn build_interp() -> i64 {
     return 0;
 }
 
+# ---------- 功能2：多语言混合构建（mo+C 单一二进制；py/sh/js 收编进包） ----------
+# 目录约定（项目目录下）：src/ 墨语言、native/ C（native/main.c 可选，extern 调 mo 导出 fn）、
+# scripts/ shell、py/ python、web/ js。产出：<name>-mixed 可执行 + <name>.mo.tar.gz 混合语言包。
+fn pkg_top_field(txt: i64, key: i64, out: i64) -> i64 {
+    # 顶层 key = value（跳过 # 注释），写 out
+    let p: i64 = txt;
+    while load8(p) != 0 {
+        let le: i64 = p;
+        while load8(le) != 10 && load8(le) != 0 { le = le + 1; }
+        if le - p < 512 && load8(p) != 35 {
+            memcpy(&LINEBUF, p, le - p);
+            store8(&LINEBUF + (le - p), 0);
+            let eq: i64 = strstr(&LINEBUF, "=");
+            if eq >= 0 {
+                store8(&LINEBUF + eq, 0);
+                let kb: i64 = malloc(64);
+                trim_copy(kb, &LINEBUF);
+                if streq(kb, key) == 1 {
+                    trim_copy(out, &LINEBUF + eq + 1);
+                    return 0;
+                }
+            }
+        }
+        if load8(le) == 0 { break; }
+        p = le + 1;
+    }
+    store8(out, 0);
+    return 0 - 1;
+}
+
+fn build_mixed() -> i64 {
+    let langs: i64 = malloc(256);
+    # 语言清单：按目录存在性自动判定
+    strcpy(langs, "mo");
+    strcpy(&PATHBUF, &MDIR); strcat(&PATHBUF, "/native"); if fs_file_exists(&PATHBUF) == 1 { strcat(langs, ",c"); }
+    strcpy(&PATHBUF, &MDIR); strcat(&PATHBUF, "/py"); if fs_file_exists(&PATHBUF) == 1 { strcat(langs, ",python"); }
+    strcpy(&PATHBUF, &MDIR); strcat(&PATHBUF, "/scripts"); if fs_file_exists(&PATHBUF) == 1 { strcat(langs, ",sh"); }
+    strcpy(&PATHBUF, &MDIR); strcat(&PATHBUF, "/web"); if fs_file_exists(&PATHBUF) == 1 { strcat(langs, ",js"); }
+    strcpy(&LINEBUF, "mobuild[mixed] 语言组合: ");   # 注意：print(变量) 被分派为 print_i64，字符串须经缓冲
+    strcat(&LINEBUF, langs);
+    print(&LINEBUF);
+    print("\n");
+    # 1. mo 部分 → 导出 .o（cso：顶层 fn 全导出）
+    if gen_c("cso") != 0 { return 1; }
+    strcpy(&CMDBUF, "gcc -w -c -fPIC -O2 -fno-lto -fcf-protection=none -fno-strict-aliasing -o ");
+    strcat(&CMDBUF, &OUTD);
+    strcat(&CMDBUF, "_mo.o ");
+    strcat(&CMDBUF, &OUTD);
+    strcat(&CMDBUF, "_c.c");
+    if run_sh(&CMDBUF) != 0 { print("mobuild: mo→.o 失败\n"); return 1; }
+    # 2. 链接：native/*.c（含可选 main.c）+ mo .o → 单一二进制
+    # 2. 链接：native/*.c（含可选 main.c）+ mo .o → 单一二进制
+    strcpy(&CMDBUF, "gcc -w -O2 -fno-lto -o ");
+    strcat(&CMDBUF, &OUTD);
+    strcat(&CMDBUF, "-mixed ");
+    strcpy(&PATHBUF, &MDIR);
+    strcat(&PATHBUF, "/native");
+    if fs_file_exists(&PATHBUF) == 1 {
+        strcat(&CMDBUF, &MDIR);
+        strcat(&CMDBUF, "/native/*.c ");
+    }
+    strcat(&CMDBUF, &OUTD);
+    strcat(&CMDBUF, "_mo.o");
+    if run_sh(&CMDBUF) != 0 { print("mobuild: mixed 链接失败\n"); return 1; }
+    # 3. 冒烟运行
+    strcpy(&CMDBUF, &OUTD);
+    strcat(&CMDBUF, "-mixed");
+    let rrc: i64 = run_sh(&CMDBUF);
+    if rrc != 0 { print("mobuild: mixed 冒烟运行失败 rc="); print_i64(rrc); print("\n"); return 1; }
+    # 4. 组包：staging 目录（bin/py/scripts/web/mo.toml）
+    strcpy(&CMDBUF, "rm -rf ");
+    strcat(&CMDBUF, &OUTD);
+    strcat(&CMDBUF, ".pkg && mkdir -p ");
+    strcat(&CMDBUF, &OUTD);
+    strcat(&CMDBUF, ".pkg/bin");
+    if run_sh(&CMDBUF) != 0 { return 1; }
+    strcpy(&CMDBUF, "cp ");
+    strcat(&CMDBUF, &OUTD);
+    strcat(&CMDBUF, "-mixed ");
+    strcat(&CMDBUF, &OUTD);
+    strcat(&CMDBUF, ".pkg/bin/");
+    strcat(&CMDBUF, &G_NAME);
+    if run_sh(&CMDBUF) != 0 { return 1; }
+    strcpy(&PATHBUF, &MDIR);
+    strcat(&PATHBUF, "/py");
+    if fs_file_exists(&PATHBUF) == 1 {
+        strcpy(&CMDBUF, "mkdir -p ");
+        strcat(&CMDBUF, &OUTD);
+        strcat(&CMDBUF, ".pkg/py && cp ");
+        strcat(&CMDBUF, &MDIR);
+        strcat(&CMDBUF, "/py/* ");
+        strcat(&CMDBUF, &OUTD);
+        strcat(&CMDBUF, ".pkg/py/");
+        run_sh(&CMDBUF);
+    }
+    strcpy(&PATHBUF, &MDIR);
+    strcat(&PATHBUF, "/scripts");
+    if fs_file_exists(&PATHBUF) == 1 {
+        strcpy(&CMDBUF, "mkdir -p ");
+        strcat(&CMDBUF, &OUTD);
+        strcat(&CMDBUF, ".pkg/scripts && cp ");
+        strcat(&CMDBUF, &MDIR);
+        strcat(&CMDBUF, "/scripts/* ");
+        strcat(&CMDBUF, &OUTD);
+        strcat(&CMDBUF, ".pkg/scripts/");
+        run_sh(&CMDBUF);
+    }
+    strcpy(&PATHBUF, &MDIR);
+    strcat(&PATHBUF, "/web");
+    if fs_file_exists(&PATHBUF) == 1 {
+        strcpy(&CMDBUF, "mkdir -p ");
+        strcat(&CMDBUF, &OUTD);
+        strcat(&CMDBUF, ".pkg/web && cp ");
+        strcat(&CMDBUF, &MDIR);
+        strcat(&CMDBUF, "/web/* ");
+        strcat(&CMDBUF, &OUTD);
+        strcat(&CMDBUF, ".pkg/web/");
+        run_sh(&CMDBUF);
+    }
+    # 5. 写 mo.toml（mpkg 兼容：name/version/langs/入口）
+    let tf: i64 = malloc(256);
+    strcpy(tf, &OUTD);
+    strcat(tf, ".pkg/mo.toml");
+    let fd: i64 = fopen(tf, 65, 0);
+    if fd <= 0 { print("mobuild: 写 mo.toml 失败\n"); return 1; }
+    strcpy(&LINEBUF, "name = \"");
+    strcat(&LINEBUF, &G_NAME);
+    strcat(&LINEBUF, "\"\nversion = \"");
+    strcat(&LINEBUF, &G_VER);
+    strcat(&LINEBUF, "\"\nlangs = \"");
+    strcat(&LINEBUF, langs);
+    strcat(&LINEBUF, "\"\n\n[dependencies]\n");
+    fwrite(fd, &LINEBUF, strlen(&LINEBUF));
+    syscall(3, fd, 0, 0, 0, 0, 0);
+    # 6. mpkg pack → 混合语言包（.mo.tar.gz）
+    strcpy(&CMDBUF, &G_MOBIN);
+    strcat(&CMDBUF, "/mopkg pack ");
+    strcat(&CMDBUF, &OUTD);
+    strcat(&CMDBUF, ".pkg ");
+    strcat(&CMDBUF, &OUTD);
+    strcat(&CMDBUF, ".mo.tar.gz");
+    if run_sh(&CMDBUF) != 0 { print("mobuild: mopkg pack 失败（需 bin/mopkg）\n"); return 1; }
+    print("mobuild[mixed] 包已产出（mpkg 兼容）\n");
+    return 0;
+}
+
 # ---------- 产物核验（存在 + 报大小） ----------
 fn verify(name: i64) -> i64 {
     strcpy(&PATHBUF, &DISTD);
@@ -361,7 +507,7 @@ fn verify(name: i64) -> i64 {
 }
 
 fn usage() -> i64 {
-    print("用法: mobuild [项目目录] [-t elf|dynamic|so|obj|a64|musl|wasm|interp|all]\n");
+    print("用法: mobuild [项目目录] [-t elf|dynamic|so|obj|a64|musl|wasm|interp|mixed|all]\n");
     print("读项目目录下 mo.mod（name/version/main），按形态构建到 <dir>/dist-mobuild/\n");
     return 2;
 }
@@ -417,6 +563,12 @@ fn run_one(t: i64) -> i64 {
         if r == 0 { r = verify(nm); }
         return r;
     }
+    if streq(t, "mixed") == 1 {
+        r = build_mixed();
+        strcpy(nm, &G_NAME); strcat(nm, ".mo.tar.gz");
+        if r == 0 { r = verify(nm); }
+        return r;
+    }
     if streq(t, "help") == 1 { usage(); return 2; }
     print("mobuild: 未知形态 "); print(t); print("\n");
     return 2;
@@ -444,12 +596,12 @@ fn main() -> i64 {
         return run_one(&G_TARGET);
     }
     # all：依次全形态；obj 依赖 so 的 C 源（顺序保证）；wasm 失败不阻断
-    let order: [8] i64 = 0;
+    let order: [9] i64 = 0;
     order[0] = "elf"; order[1] = "dynamic"; order[2] = "so"; order[3] = "obj";
-    order[4] = "a64"; order[5] = "musl"; order[6] = "wasm"; order[7] = "interp";
+    order[4] = "a64"; order[5] = "musl"; order[6] = "wasm"; order[7] = "interp"; order[8] = "mixed";
     let failed: i64 = 0;
     let si: i64 = 0;
-    while si < 8 {
+    while si < 9 {
         let r: i64 = run_one(order[si]);
         if r != 0 { failed = failed + 1; }
         si = si + 1;
