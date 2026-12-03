@@ -8113,9 +8113,52 @@ fn fs_header() -> i64 {
         line("static int __atomic_compare_exchange_8(unsigned char* p, unsigned char* exp, long long des, long long weak, long long smo, long long fmo){ (void)weak;(void)smo;(void)fmo; long long e=*(long long*)exp; long long ok=__atomic_compare_exchange_n((long long*)p,&e,des,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST); *(long long*)exp=e; return (int)ok; }");
         line("static long long __atomic_add_fetch_8(unsigned char* p, long long v, long long mo){ (void)mo; return __atomic_add_fetch((long long*)p,v,__ATOMIC_SEQ_CST); }");
     }
-    line("typedef void* jmp_buf[8];");
+    line("typedef void* jmp_buf[22];");
+    line("#if defined(__aarch64__)");
+    line("/* 自己实现 setjmp/longjmp：clang 在 aarch64 上不支持 __builtin_longjmp");
+    line("   （\"not supported for the current target\"），而 cfs 目标不链 libc。");
+    line("   保存 x19-x30、sp、d8-d15；恢复后 x0=返回值并 br x30。 */");
+    line("#define setjmp(b) mo_sj((b))");
+    line("#define longjmp(b,v) mo_lj((b),(int)(v))");
+    line("static int mo_sj(jmp_buf b){");
+    line("  __asm__ volatile(");
+    line("    \"stp x19, x20, [%0,#0]\\n\\t\"");
+    line("    \"stp x21, x22, [%0,#16]\\n\\t\"");
+    line("    \"stp x23, x24, [%0,#32]\\n\\t\"");
+    line("    \"stp x25, x26, [%0,#48]\\n\\t\"");
+    line("    \"stp x27, x28, [%0,#64]\\n\\t\"");
+    line("    \"stp x29, x30, [%0,#80]\\n\\t\"");
+    line("    \"mov x9, sp\\n\\t\"");
+    line("    \"str x9, [%0,#96]\\n\\t\"");
+    line("    \"stp d8,  d9,  [%0,#104]\\n\\t\"");
+    line("    \"stp d10, d11, [%0,#120]\\n\\t\"");
+    line("    \"stp d12, d13, [%0,#136]\\n\\t\"");
+    line("    \"stp d14, d15, [%0,#152]\\n\\t\"");
+    line("    : \"+r\"(b) : : \"memory\",\"x9\",\"x10\",\"x11\",\"x12\",\"x13\",\"x14\",\"x15\",\"x16\",\"x17\", \"d8\",\"d9\",\"d10\",\"d11\",\"d12\",\"d13\",\"d14\",\"d15\");");
+    line("  return 0;");
+    line("}");
+    line("static void mo_lj(jmp_buf b,int v){");
+    line("  __asm__ volatile(");
+    line("    \"ldp x19, x20, [%0,#0]\\n\\t\"");
+    line("    \"ldp x21, x22, [%0,#16]\\n\\t\"");
+    line("    \"ldp x23, x24, [%0,#32]\\n\\t\"");
+    line("    \"ldp x25, x26, [%0,#48]\\n\\t\"");
+    line("    \"ldp x27, x28, [%0,#64]\\n\\t\"");
+    line("    \"ldp x29, x30, [%0,#80]\\n\\t\"");
+    line("    \"ldr x9, [%0,#96]\\n\\t\"");
+    line("    \"mov sp, x9\\n\\t\"");
+    line("    \"ldp d8,  d9,  [%0,#104]\\n\\t\"");
+    line("    \"ldp d10, d11, [%0,#120]\\n\\t\"");
+    line("    \"ldp d12, d13, [%0,#136]\\n\\t\"");
+    line("    \"ldp d14, d15, [%0,#152]\\n\\t\"");
+    line("    \"mov w0, %1\\n\\t\"");
+    line("    \"br x30\\n\\t\"");
+    line("    : : \"r\"(b), \"r\"(v) : \"memory\",\"x0\",\"x19\",\"x20\",\"x21\",\"x22\",\"x23\",\"x24\",\"x25\",\"x26\",\"x27\",\"x28\",\"x29\",\"x30\",\"x9\", \"d8\",\"d9\",\"d10\",\"d11\",\"d12\",\"d13\",\"d14\",\"d15\");");
+    line("}");
+    line("#else");
     line("#define setjmp(b) __builtin_setjmp((void**)(b))");
     line("#define longjmp(b,v) __builtin_longjmp((void**)(b),(int)(v))");
+    line("#endif");
     # 前置声明：真正的定义在文件末尾（紧邻 _start，因为它要读初始栈）。
     # 少了这两行，源码里用 argc() 会触发隐式声明 int argc()，
     # 于是后面 static 定义时报
@@ -8142,7 +8185,8 @@ fn fs_header() -> i64 {
         # （宏把 `unsigned char* argv(long i){` 展开成非声明 → 编译错）。argv() 函数
         # 在 T_FS 段已正确实现，删宏即可；__mo_argc/__mo_argv 由通用区定义。
         line("static void panic(const unsigned char* m){ long mn=0; while(m[mn]) mn++; mo_syscall(MO_WRITE_, 2, (long)m, mn, 0, 0, 0); if(__mjn>0){ __mje=2; longjmp(__mjb[__mjn],1); } mo_syscall(MO_EXIT_, 1, 0, 0, 0, 0, 0); }");
-        line("static long long mo_oob(long long i, long long n){ if(i<0){ i+=n; } if(i<0||i>=n){ if(__mjn>0){ __mje=1; longjmp(__mjb[__mjn],1); } mo_syscall(MO_WRITE_, 2, (long)\"index out of bounds\\n\", 19, 0, 0, 0); mo_syscall(MO_EXIT_, 1, 0, 0, 0, 0, 0); } return i; }");
+        line("static void mo_obad(long long i,long long n){char bb[80];int k=0;int m;char t[24];long long v;bb[k++]='O';bb[k++]='O';bb[k++]='B';bb[k++]=' ';bb[k++]='i';bb[k++]='=';v=i;if(v<0){bb[k++]='-';v=-v;}m=0;if(v==0)t[m++]='0';while(v>0){t[m++]='0'+(int)(v%10);v/=10;}while(m>0)bb[k++]=t[--m];bb[k++]=0x2c;bb[k++]='n';bb[k++]='=';v=n;if(v<0){bb[k++]='-';v=-v;}m=0;if(v==0)t[m++]='0';while(v>0){t[m++]='0'+(int)(v%10);v/=10;}while(m>0)bb[k++]=t[--m];bb[k++]=0x0a;mo_syscall(MO_WRITE_,2,(long)bb,k,0,0,0);mo_syscall(MO_EXIT_,1,0,0,0,0,0);}");
+        line("static long long mo_oob(long long i,long long n){ if(i<0){ i+=n; } if(i<0||i>=n){ if(__mjn>0){ __mje=1; longjmp(__mjb[__mjn],1); } mo_obad(i,n); } return i; }");
             line("static void assert_(long c, const unsigned char* m){ if(c) return; long mn=0; while(m[mn]) mn++; mo_syscall(MO_WRITE_, 2, (long)m, mn, 0, 0, 0); if(__mjn>0){ __mje=2; longjmp(__mjb[__mjn],1); } mo_syscall(MO_EXIT_, 1, 0, 0, 0, 0, 0); }");
         emit_fs_print();
         return 0;
@@ -8166,7 +8210,8 @@ fn fs_header() -> i64 {
         line("static void __attribute__((noreturn)) mo_exit(long c){ mo_syscall(94,c,0,0,0,0,0); for(;;){} }");
         line("static void assert_(long c, const unsigned char* m){ if(c) return; long mn=0; while(m[mn]) mn++; mo_syscall(MO_WRITE_, 2, (long)m, mn, 0, 0, 0); if(__mjn>0){ __mje=2; longjmp(__mjb[__mjn],1); } mo_syscall(MO_EXIT_, 1, 0, 0, 0, 0, 0); }");
         line("static void panic(const unsigned char* m){ long mn=0; while(m[mn]) mn++; mo_syscall(MO_WRITE_, 2, (long)m, mn, 0, 0, 0); if(__mjn>0){ __mje=2; longjmp(__mjb[__mjn],1); } mo_syscall(MO_EXIT_, 1, 0, 0, 0, 0, 0); }");
-        line("static long long mo_oob(long long i, long long n){ if(i<0){ i+=n; } if(i<0||i>=n){ if(__mjn>0){ __mje=1; longjmp(__mjb[__mjn],1); } mo_syscall(MO_WRITE_, 2, (long)\"index out of bounds\\n\", 19, 0, 0, 0); mo_syscall(MO_EXIT_, 1, 0, 0, 0, 0, 0); } return i; }");
+        line("static void mo_obad(long long i,long long n){char bb[80];int k=0;int m;char t[24];long long v;bb[k++]='O';bb[k++]='O';bb[k++]='B';bb[k++]=' ';bb[k++]='i';bb[k++]='=';v=i;if(v<0){bb[k++]='-';v=-v;}m=0;if(v==0)t[m++]='0';while(v>0){t[m++]='0'+(int)(v%10);v/=10;}while(m>0)bb[k++]=t[--m];bb[k++]=0x2c;bb[k++]='n';bb[k++]='=';v=n;if(v<0){bb[k++]='-';v=-v;}m=0;if(v==0)t[m++]='0';while(v>0){t[m++]='0'+(int)(v%10);v/=10;}while(m>0)bb[k++]=t[--m];bb[k++]=0x0a;mo_syscall(MO_WRITE_,2,(long)bb,k,0,0,0);mo_syscall(MO_EXIT_,1,0,0,0,0,0);}");
+        line("static long long mo_oob(long long i,long long n){ if(i<0){ i+=n; } if(i<0||i>=n){ if(__mjn>0){ __mje=1; longjmp(__mjb[__mjn],1); } mo_obad(i,n); } return i; }");
         emit_fs_print();
         return 0;
     }
@@ -8191,7 +8236,8 @@ fn fs_header() -> i64 {
     line("static jmp_buf __mjb[8]; static long long __mjn = 0; static long long __mje = 0;");
     line("static void assert_(long c, const unsigned char* m){ if(c) return; long mn=0; while(m[mn]) mn++; mo_syscall(MO_WRITE_, 2, (long)m, mn, 0, 0, 0); if(__mjn>0){ __mje=2; longjmp(__mjb[__mjn],1); } mo_syscall(MO_EXIT_, 1, 0, 0, 0, 0, 0); }");
     line("static void panic(const unsigned char* m){ long mn=0; while(m[mn]) mn++; mo_syscall(MO_WRITE_, 2, (long)m, mn, 0, 0, 0); if(__mjn>0){ __mje=2; longjmp(__mjb[__mjn],1); } mo_syscall(MO_EXIT_, 1, 0, 0, 0, 0, 0); }");
-    line("static long long mo_oob(long long i, long long n){ if(i<0){ i+=n; } if(i<0||i>=n){ if(__mjn>0){ __mje=1; longjmp(__mjb[__mjn],1); } mo_syscall(MO_WRITE_, 2, (long)\"index out of bounds\\n\", 19, 0, 0, 0); mo_syscall(MO_EXIT_, 1, 0, 0, 0, 0, 0); } return i; }");
+    line("static void mo_obad(long long i,long long n){char bb[80];int k=0;int m;char t[24];long long v;bb[k++]='O';bb[k++]='O';bb[k++]='B';bb[k++]=' ';bb[k++]='i';bb[k++]='=';v=i;if(v<0){bb[k++]='-';v=-v;}m=0;if(v==0)t[m++]='0';while(v>0){t[m++]='0'+(int)(v%10);v/=10;}while(m>0)bb[k++]=t[--m];bb[k++]=0x2c;bb[k++]='n';bb[k++]='=';v=n;if(v<0){bb[k++]='-';v=-v;}m=0;if(v==0)t[m++]='0';while(v>0){t[m++]='0'+(int)(v%10);v/=10;}while(m>0)bb[k++]=t[--m];bb[k++]=0x0a;mo_syscall(MO_WRITE_,2,(long)bb,k,0,0,0);mo_syscall(MO_EXIT_,1,0,0,0,0,0);}");
+    line("static long long mo_oob(long long i,long long n){ if(i<0){ i+=n; } if(i<0||i>=n){ if(__mjn>0){ __mje=1; longjmp(__mjb[__mjn],1); } mo_obad(i,n); } return i; }");
         emit_fs_print();
     return 0;
 }
@@ -8731,10 +8777,54 @@ fn emit_header() -> i64 {
         line("#undef ENOTDIR");
         line("#undef EMFILE");
         line("#include <sys/syscall.h>");
+        line("#if defined(__aarch64__)");
+        line("#define MO_A64_AT (-100)");
+        line("static long long mo_sys_arch(long long n,long long a,long long b,long long c,long long d,long long e,long long f){");
+        line("  switch(n){");
+        line("  case 0:  return syscall(63,a,b,c,d,e,f);");
+        line("  case 1:  return syscall(64,a,b,c,d,e,f);");
+        line("  case 2:  return syscall(56,MO_A64_AT,a,b,c,d,e);");
+        line("  case 3:  return syscall(57,a,b,c,d,e,f);");
+        line("  case 4:  return syscall(79,MO_A64_AT,a,b,0,0,0);");
+        line("  case 8:  return syscall(62,a,b,c,d,e,f);");
+        line("  case 9:  return syscall(222,a,b,c,d,e,f);");
+        line("  case 11: return syscall(215,a,b,c,d,e,f);");
+        line("  case 12: return syscall(214,a,b,c,d,e,f);");
+        line("  case 16: return syscall(29,a,b,c,d,e,f);");
+        line("  case 22: return syscall(59,a,b,0,0,0,0);");
+        line("  case 33: return syscall(24,a,b,0,0,0,0);");
+        line("  case 39: return syscall(172,a,b,c,d,e,f);");
+        line("  case 41: return syscall(198,a,b,c,d,e,f);");
+        line("  case 42: return syscall(203,a,b,c,d,e,f);");
+        line("  case 43: return syscall(202,a,b,c,d,e,f);");
+        line("  case 60: return syscall(93,a,b,c,d,e,f);");
+        line("  case 61: return syscall(260,a,b,c,d,e,f);");
+        line("  case 62: return syscall(129,a,b,c,d,e,f);");
+        line("  case 63: return syscall(160,a,b,c,d,e,f);");
+        line("  case 72: return syscall(25,a,b,c,d,e,f);");
+        line("  case 79: return syscall(17,a,b,c,d,e,f);");
+        line("  case 80: return syscall(49,a,b,c,d,e,f);");
+        line("  case 83: return syscall(34,MO_A64_AT,a,0755,0,0,0);");
+        line("  case 87: return syscall(35,MO_A64_AT,a,0,0,0,0);");
+        line("  case 96: return syscall(169,a,b,0,0,0,0);");
+        line("  case 99: return syscall(179,a,b,c,d,e,f);");
+        line("  case 137:return syscall(137,a,b,c,d,e,f);");
+        line("  case 202:return syscall(98,a,b,c,d,e,f);");
+        line("  case 217:return syscall(61,a,b,c,d,e,f);");
+        line("  case 228:return syscall(113,a,b,c,d,e,f);");
+        line("  case 231:return syscall(94,a,b,c,d,e,f);");
+        line("  case 257:return syscall(56,a,b,c,d,e,f);");
+        line("  case 262:return syscall(79,a,b,c,d,e,f);");
+        line("  default: return syscall(n,a,b,c,d,e,f);");
+        line("  }");
+        line("}");
+        line("#else");
+        line("static long long mo_sys_arch(long long n,long long a,long long b,long long c,long long d,long long e,long long f){ return syscall(n,a,b,c,d,e,f); }");
+        line("#endif");
         line("static long long mo_syscall(long long n,long long a,long long b,long long c,long long d,long long e,long long f){");
         # v1.1200: glibc syscall() 出错返回 -1+errno；mo 原语语义=负 errno（moc 内联汇编版）。
         # 对齐：失败时返回 -errno（118 futex 断言 -EAGAIN=-11 依赖此语义）。
-        line("  long long r = syscall(n,a,b,c,d,e,f);");
+        line("  long long r = mo_sys_arch(n,a,b,c,d,e,f);");
         line("  if (r == -1 && errno != 0) return -errno;");
         line("  return r;");
         line("}");
@@ -8797,7 +8887,8 @@ fn emit_header() -> i64 {
         line("#define argv(i) ((unsigned char*)__mo_argv[(long)(i)])");
         line("static long argc(void){ return (long)__mo_argc; }");
         line("static void panic(const char* m){ fprintf(stderr, \"%s\", m); if(__mjn>0){ __mje=2; longjmp(__mjb[__mjn],1); } exit(1); }");
-        line("static long long mo_oob(long long i, long long n){ if(i<0){ i+=n; } if(i<0||i>=n){ if(__mjn>0){ __mje=1; longjmp(__mjb[__mjn],1); } fprintf(stderr, \"index out of bounds\\n\"); exit(1);} return i; }");
+        line("static void mo_obad(long long i,long long n){fprintf(stderr,\"OOB i=%lld n=%lld\\n\",i,n);exit(1);}");
+        line("static long long mo_oob(long long i,long long n){ if(i<0){ i+=n; } if(i<0||i>=n){ mo_obad(i,n); } return i; }");
         line("static long long mo_arr_has(unsigned char* a, long long n, long long v){ long long i; for(i=0;i<n;i++){ if(((long long*)a)[i]==v) return 1; } return 0; }");
         line("static long long mo_arr_has2(double* a, long long n, double v){ long long i; for(i=0;i<n;i++){ if(a[i]==v) return 1; } return 0; }");
         line("static long long mo_arr_hasb(unsigned char* a, long long n, long long v){ long long i; for(i=0;i<n;i++){ if(a[i]==v) return 1; } return 0; }");

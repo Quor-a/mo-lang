@@ -24,7 +24,7 @@ var d_pos: i64 = 0;
 
 # 打开目录，返回 0 表示成功
 fn dir_open(path: i64) -> i64 {
-    d_fd = syscall(2, path, 65536, 0, 0, 0);
+    d_fd = syscall(2, path, 0, 0, 0, 0);   # 不传 O_DIRECTORY（x86/arm64 常量不同）
     if d_fd < 0 { return -1; }
     d_len = 0;
     d_pos = 0;
@@ -88,7 +88,12 @@ fn stat_size(path: i64) -> i64 {
 fn stat_mode(path: i64) -> i64 {
     let r: i64 = syscall(4, path, &st_buf, 0, 0, 0);
     if r < 0 { return -1; }
-    return load8(&st_buf + 24) + load8(&st_buf + 25) * 256;
+    # 架构自适应：x86-64 st_mode 在 +24，aarch64 在 +16（+24 是 uid）
+    let m24: i64 = load8(&st_buf + 24) + load8(&st_buf + 25) * 256;
+    if (m24 & 61440) != 0 { return m24; }
+    let m16: i64 = load8(&st_buf + 16) + load8(&st_buf + 17) * 256;
+    if (m16 & 61440) != 0 { return m16; }
+    return 0;
 }
 
 # 是否为普通文件 / 目录

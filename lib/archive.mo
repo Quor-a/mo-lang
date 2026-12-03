@@ -432,8 +432,9 @@ fn gz_read_codes() -> i64 {
     while i < 19 { GZ_CLLEN[i] = 0; i = i + 1; }
     i = 0;
     while i < hclen {
-        GZ_TB = GZ_CLORD[i];
-        GZ_CLLEN[GZ_TB] = gz_bits(3);
+        let tb0: i64 = GZ_CLORD[i];
+        let v3: i64 = gz_bits(3);
+        GZ_CLLEN[tb0] = v3;
         i = i + 1;
     }
     # 解码 hlit+hdist 个码长(带 16/17/18 RLE)
