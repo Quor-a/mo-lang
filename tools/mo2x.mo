@@ -8120,6 +8120,7 @@ fn fs_header() -> i64 {
     line("   保存 x19-x30、sp、d8-d15；恢复后 x0=返回值并 br x30。 */");
     line("#define setjmp(b) mo_sj((b))");
     line("#define longjmp(b,v) mo_lj((b),(int)(v))");
+    line("__asm__(\".text\\n.p2align 2\\nmo_ctx_swap:\\nstp x19,x20,[x0,#0]\\nstp x21,x22,[x0,#16]\\nstp x23,x24,[x0,#32]\\nstp x25,x26,[x0,#48]\\nstp x27,x28,[x0,#64]\\nstp x29,x30,[x0,#80]\\nmov x9,sp\\nstr x9,[x0,#96]\\nstp d8,d9,[x0,#104]\\nstp d10,d11,[x0,#120]\\nstp d12,d13,[x0,#136]\\nstp d14,d15,[x0,#152]\\nldp x19,x20,[x1,#0]\\nldp x21,x22,[x1,#16]\\nldp x23,x24,[x1,#32]\\nldp x25,x26,[x1,#48]\\nldp x27,x28,[x1,#64]\\nldp x29,x30,[x1,#80]\\nldr x9,[x1,#96]\\nmov sp,x9\\nldp d8,d9,[x1,#104]\\nldp d10,d11,[x1,#120]\\nldp d12,d13,[x1,#136]\\nldp d14,d15,[x1,#152]\\nbr x30\\n\");");
     line("static int mo_sj(jmp_buf b){");
     line("  __asm__ volatile(");
     line("    \"stp x19, x20, [%0,#0]\\n\\t\"");
@@ -8889,6 +8890,11 @@ fn emit_header() -> i64 {
         line("static void panic(const char* m){ fprintf(stderr, \"%s\", m); if(__mjn>0){ __mje=2; longjmp(__mjb[__mjn],1); } exit(1); }");
         line("static void mo_obad(long long i,long long n){fprintf(stderr,\"OOB i=%lld n=%lld\\n\",i,n);exit(1);}");
         line("static long long mo_oob(long long i,long long n){ if(i<0){ i+=n; } if(i<0||i>=n){ mo_obad(i,n); } return i; }");
+        line("#if defined(__aarch64__)");
+        line("__asm__(\".text\\n.p2align 2\\nmo_ctx_swap:\\nstp x19,x20,[x0,#0]\\nstp x21,x22,[x0,#16]\\nstp x23,x24,[x0,#32]\\nstp x25,x26,[x0,#48]\\nstp x27,x28,[x0,#64]\\nstp x29,x30,[x0,#80]\\nmov x9,sp\\nstr x9,[x0,#96]\\nstp d8,d9,[x0,#104]\\nstp d10,d11,[x0,#120]\\nstp d12,d13,[x0,#136]\\nstp d14,d15,[x0,#152]\\nldp x19,x20,[x1,#0]\\nldp x21,x22,[x1,#16]\\nldp x23,x24,[x1,#32]\\nldp x25,x26,[x1,#48]\\nldp x27,x28,[x1,#64]\\nldp x29,x30,[x1,#80]\\nldr x9,[x1,#96]\\nmov sp,x9\\nldp d8,d9,[x1,#104]\\nldp d10,d11,[x1,#120]\\nldp d12,d13,[x1,#136]\\nldp d14,d15,[x1,#152]\\nbr x30\\n\");");
+        line("#else");
+        line("static long long mo_ctx_swap(unsigned char* a, unsigned char* b){ (void)a; (void)b; return 0; }");
+        line("#endif");
         line("static long long mo_arr_has(unsigned char* a, long long n, long long v){ long long i; for(i=0;i<n;i++){ if(((long long*)a)[i]==v) return 1; } return 0; }");
         line("static long long mo_arr_has2(double* a, long long n, double v){ long long i; for(i=0;i<n;i++){ if(a[i]==v) return 1; } return 0; }");
         line("static long long mo_arr_hasb(unsigned char* a, long long n, long long v){ long long i; for(i=0;i<n;i++){ if(a[i]==v) return 1; } return 0; }");
