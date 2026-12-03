@@ -44,6 +44,7 @@ var FMODE: i64 = 0;    # f-string 状态：1 = {expr} 之后还有片段
 var FSTOP: i64 = 0;    # lex_fstr_frag 的停止原因：123 = 遇到 {，34 = 收尾引号   # *at 插入的 dfd 值；fork→clone 时插 SIGCHLD(17)，epoll_wait→pwait 插 sigmask=NULL(0)   # *at 插入的 dfd 值；fork→clone 时插 SIGCHLD(17)，epoll_wait→pwait 插 sigmask=NULL(0)
 var FS_ATTAIL: i64 = 0;
 var TGT: i64 = 1;
+var CSO: i64 = 0;
 var T_JAVA: i64 = 10;
 var T_GO:   i64 = 11;
 var T_RUST: i64 = 12;
@@ -7958,7 +7959,7 @@ fn pass_file(i: i64, kind: i64) -> i64 {
                         } else {
                         if kind == 2 {
                             if is_gen() == 1 { skip_balanced(); } else { if is_c_like() == 1 {
-                                outs("static ");
+                                if CSO == 0 { outs("static "); }
                                 emit_sig();
                                 outs(";");
                                 nl();
@@ -7976,7 +7977,7 @@ fn pass_file(i: i64, kind: i64) -> i64 {
                                         if NEMITF < 256 { EMITFH[NEMITF] = duph; NEMITF = NEMITF + 1; }
                                         # v1.1198: PTRV/ARRV 是作用域表 —— 不清会跨函数/文件误命中
                                         #（str.mo 的 i64 局部 m 命中陈旧 ptr 名 m → 假 cast + 池偏移崩溃）
-                                        if is_c_like() == 1 { outs("static "); }
+                                        if is_c_like() == 1 { if CSO == 0 { outs("static "); } }
                                         emit_sig(); emit_block_body();
                                     } else { skip_balanced(); }
                                 }
@@ -9218,10 +9219,11 @@ fn emit_footer() -> i64 {
         line("}");
         return 0;
     }
-    if is_c_like() == 1 {
+    if is_c_like() == 1 && CSO == 0 {
         line("int main(int argc, char** argv){ __mo_argc=argc; __mo_argv=(unsigned char**)argv; return (int)mo_main(); }");
         return 0;
     }
+    if CSO == 1 { return 0; }
     if TGT == T_JS {
         line("process.exit(main());");
         return 0;
@@ -9667,6 +9669,7 @@ fn g_block() -> i64 {
 # （墨语言的 else 必须紧跟 }，深层嵌套极易写错）
 fn target_id(t: i64) -> i64 {
     if streq(t, "c") == 1 { TGT = T_C; return 1; }
+    if streq(t, "cso") == 1 { TGT = T_C; CSO = 1; return 1; }
     if streq(t, "js") == 1 { TGT = T_JS; return 1; }
     if streq(t, "py") == 1 { TGT = T_PY; return 1; }
     if streq(t, "perl") == 1 { set_profile(T_PERL); return 1; }
@@ -9699,7 +9702,7 @@ fn target_id(t: i64) -> i64 {
 fn main() -> i64 {
     if argc() < 3 {
         print("usage: mo2x <file.mo> <target>\n");
-        print("target: c | cfs | cfs-aarch64 | cfs-riscv64 | cfs-s390x | cfs-ppc64le\n");
+        print("target: c | cso | cfs | cfs-aarch64 | cfs-riscv64 | cfs-s390x | cfs-ppc64le\n");
         print("        kern | uefi | js | py | perl\n");
         print("        java | go | rust | cs | swift | ruby | lua | php\n");
         return 2;
