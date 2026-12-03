@@ -11635,3 +11635,10 @@ mo2x uic component DSL 展开 + 版本号规范：
 - bin/seed（src/asm/*.s 汇编 Stage0）现可编译完整 compiler.mo：seed→moc1(2,296,182B)→moc2(2,300,559B)，moc2 与宿主 bin/moc 构建逐字节一致（自举不动点）。
 - 关键修复：let 处理器一律 declare_local（no-pop 符号表下复用 GT==3 会撞参数槽）；符号表 [512]→[1024]；数组步长 esz==1 不缩放（字节/i64 统一）；tok_is 后补 testq。
 - 调试探针全部移除；回归 21+ 项与 moc 行为一致（t1 前向全局引用与 moc 同样拒绝）。
+
+## 产物全面排查（2026-12-03）
+- 按"工具链能力 × 平台 × 形态"全枚举重审 v1.1304.0 Release：14 → 21 资产，全部 API state=uploaded。
+- 新增形态：demo-libdemo.so（mo2x cso + gcc -shared，ctypes 实测 mo_add/mo_fib/mo_len）、demo.o（cso 目标 gcc -c，C caller 链接实测）、demo-x86_64-dynamic（动态 libc ELF）、demo-aarch64-dynamic（动态 PIE，qemu-aarch64-static 实测）、bin.moclite-x86_64（moc 直编，可运行）、android.molang-1.1304.0-arm64.tar.gz（android_distro.sh）、mo2x-x86_64-cso（能力命名）。
+- 已上传 aarch64 二进制 qemu 实测：moc-aarch64 真编译产出 ELF、mo2x-aarch64 出 C。
+- 重建 dist 与线上资产逐字节比对（bin.moc-x86_64 md5 629b4699 一致）；checksums.txt 22 项与资产一一对应。
+- 已知缺陷（如实标注）：bin.moclite-aarch64 构建失败——mo2x C 后端对 moclite.mo 尾部输出缺陷（v1.1303/1304 双版本一致，"too few arguments to mo_syscall"+文件尾截断），待另立板块修。
