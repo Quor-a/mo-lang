@@ -1424,6 +1424,22 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
             set_split_size();
             store64(&DIRTY, 1);
         }
+    } else if s_starts(&cmd, "SWAPP ") == 1 {
+        let a9: i64 = atoi(&cmd + 6);
+        let j9: i64 = 6;
+        while load8(&cmd + j9) != 0 && load8(&cmd + j9) != 32 { j9 = j9 + 1; }
+        let b9: i64 = atoi(&cmd + j9 + 1);
+        let np9: i64 = load64(&PN + ww * 8);
+        if a9 >= 0 && b9 >= 0 && a9 < np9 && b9 < np9 && a9 != b9 {
+            if load64(&PM + 15 * 8) == 0 {
+                mp_copy(a9, 15);
+                mp_copy(b9, a9);
+                mp_copy(15, b9);
+                store64(&PM + 15 * 8, 0);
+                set_split_size();
+                store64(&DIRTY, 1);
+            }
+        }
     } else if s_starts(&cmd, "SETFMT ") == 1 {
         let v9: i64 = atoi(&cmd + 7);
         if v9 == 0 || v9 == 1 {
@@ -2613,7 +2629,7 @@ fn copy_row(p: i64, r: i64, dst: i64, q0: i64) -> i64 {
     return q;
 }
 
-fn cmd_capture(name: i64, only: i64, back: i64) -> i64 {
+fn cmd_capture(name: i64, only: i64, back: i64, wsel: i64) -> i64 {
     strcpy(&SESSNAME, name);
     let csp: [128] byte = 0;
     mux_path(name, &csp);
@@ -2632,6 +2648,7 @@ fn cmd_capture(name: i64, only: i64, back: i64) -> i64 {
         print("mux: 没有会话 "); print(name); print("\n");
         return 1;
     }
+    if wsel >= 0 && wsel < load64(&WN) { store64(&W, wsel); }
     let ww: i64 = load64(&W);
     let p0: i64 = ww * 4;
     let pn: i64 = load64(&PN + ww * 8);
@@ -2747,6 +2764,23 @@ fn ctl(name: i64, req: i64, arg: i64) -> i64 {
     return ctl_close(fd);
 }
 
+fn ctl_swap(name: i64, w: i64, a: i64, b: i64) -> i64 {
+    let fd: i64 = ctl_open(name);
+    if fd < 0 { return 1; }
+    ctl_line(fd, "SELW", w);
+    sleep_ms(250);
+    let bs: [64] byte = 0;
+    store8(&bs, RS);
+    strcpy(&bs + 1, "SWAPP ");
+    cat_num(&bs, a);
+    strcat(&bs, " ");
+    cat_num(&bs, b);
+    strcat(&bs, "\n");
+    cwrite(fd, &bs, slen(&bs));
+    sleep_ms(400);
+    return ctl_close(fd);
+}
+
 fn ctl2(name: i64, r1: i64, a1: i64, r2: i64, a2: i64) -> i64 {
     let fd: i64 = ctl_open(name);
     if fd < 0 { return 1; }
@@ -2797,7 +2831,7 @@ fn flush_state(name: i64) -> i64 {
     return 0;
 }
 
-fn send_keys(name: i64, text: i64) -> i64 {
+fn send_keys(name: i64, text: i64, wsel: i64, psel: i64) -> i64 {
     let st0: i64 = headless_start(name);
     if st0 < 0 {
         print("mux: 没有会话 ");
@@ -2813,6 +2847,8 @@ fn send_keys(name: i64, text: i64) -> i64 {
     if fd < 0 { return 1; }
     if un_connect(fd, &sp) < 0 { print("mux: 连接失败\n"); return 1; }
     if st0 == 1 { sleep_ms(900); }
+    if wsel >= 0 { ctl_line(fd, "SELW", wsel); sleep_ms(200); }
+    if psel >= 0 { ctl_line(fd, "SELP", psel); sleep_ms(200); }
     let i: i64 = 0;
     while load8(text + i) != 0 {
         let b: [64] byte = 0;
@@ -2844,9 +2880,9 @@ fn cmd_sh(name: i64, text: i64) -> i64 {
     }
     store8(&nb + i, 13);
     store8(&nb + i + 1, 0);
-    send_keys(name, &nb);
+    send_keys(name, &nb, 0 - 1, 0 - 1);
     sleep_ms(600);
-    return cmd_capture(name, -1, 0);
+    return cmd_capture(name, -1, 0, 0 - 1);
 }
 
 fn key_code(s: i64) -> i64 {
@@ -2875,7 +2911,7 @@ fn cmd_sendkeys(name: i64, keys: i64, lit: i64) -> i64 {
             i = i + 1;
         }
     }
-    return send_keys(name, &nb);
+    return send_keys(name, &nb, 0 - 1, 0 - 1);
 }
 
 fn cmd_exists(name: i64) -> i64 {
@@ -2977,11 +3013,11 @@ fn main() -> i64 {
             else if streq(argv(ci), "-P") == 1 && ci + 1 < argc() { cpan = atoi(argv(ci + 1)) - 1; ci = ci + 2; }
             else { ci = ci + 1; }
         }
-        return cmd_capture(argv(2), cpan, cback);
+        return cmd_capture(argv(2), cpan, cback, 0 - 1);
     }
     if streq(argv(1), "send") == 1 {
         if argc() < 4 { return usage(); }
-        return send_keys(argv(2), argv(3));
+        return send_keys(argv(2), argv(3), 0 - 1, 0 - 1);
     }
     if streq(argv(1), "sh") == 1 {
         if argc() < 4 { return usage(); }
@@ -3009,7 +3045,11 @@ fn main() -> i64 {
         let j2: i64 = 2;
         while j2 < argc() {
             let a: i64 = argv(j2);
-            if streq(a, "-t") == 1 { j2 = j2 + 1; strcpy(&nm2, argv(j2)); }
+            if streq(a, "-t") == 1 && j2 + 1 < argc() {
+                j2 = j2 + 1;
+                parse_target(argv(j2));
+                if load8(&TGT) != 0 { strcpy(&nm2, &TGT); }
+            }
             else if streq(a, "-l") == 1 { lit2 = 1; }
             else {
                 let kc: i64 = key_code(a);
@@ -3025,17 +3065,21 @@ fn main() -> i64 {
             j2 = j2 + 1;
         }
         store8(&kb + kq, 0);
-        return send_keys(&nm2, &kb);
+        return send_keys(&nm2, &kb, TW, TP);
     }
     if streq(argv(1), "capture-pane") == 1 {
         let nm3: [64] byte = 0;
         strcpy(&nm3, "0");
         let j3: i64 = 2;
         while j3 < argc() {
-            if streq(argv(j3), "-t") == 1 { j3 = j3 + 1; strcpy(&nm3, argv(j3)); }
+            if streq(argv(j3), "-t") == 1 && j3 + 1 < argc() {
+                j3 = j3 + 1;
+                parse_target(argv(j3));
+                if load8(&TGT) != 0 { strcpy(&nm3, &TGT); }
+            }
             j3 = j3 + 1;
         }
-        return cmd_capture(&nm3, -1, 0);
+        return cmd_capture(&nm3, TP, 0, TW);
     }
     if streq(argv(1), "list-sessions") == 1 { return cmd_ls(); }
     if streq(argv(1), "has-session") == 1 {
@@ -3137,6 +3181,37 @@ fn main() -> i64 {
         if TP < 0 { TP = 0; }
         if TW >= 0 { return ctl2(&nmp, "SELW", TW, "SELP", TP); }
         return ctl(&nmp, "SELP", TP);
+    }
+    if streq(argv(1), "swap-pane") == 1 {
+        let nmsw: [64] byte = 0;
+        strcpy(&nmsw, "0");
+        let pas: i64 = 0 - 1;
+        let pbs: i64 = 0 - 1;
+        let jsw: i64 = 2;
+        while jsw < argc() {
+            if streq(argv(jsw), "-t") == 1 && jsw + 1 < argc() {
+                jsw = jsw + 1;
+                parse_target(argv(jsw));
+                if load8(&TGT) != 0 { strcpy(&nmsw, &TGT); }
+                if TW >= 0 { TW = TW; }
+                pas = TP;
+            } else if streq(argv(jsw), "-s") == 1 && jsw + 1 < argc() {
+                jsw = jsw + 1;
+                parse_target(argv(jsw));
+                if load8(&TGT) != 0 { strcpy(&nmsw, &TGT); }
+                pas = TP;
+            } else if streq(argv(jsw), "-d") == 1 && jsw + 1 < argc() {
+                jsw = jsw + 1;
+                parse_target(argv(jsw));
+                if load8(&TGT) != 0 { strcpy(&nmsw, &TGT); }
+                pbs = TP;
+            }
+            jsw = jsw + 1;
+        }
+        if pas < 0 || pbs < 0 || pas == pbs { return usage(); }
+        let wsw: i64 = 0;
+        if TW >= 0 { wsw = TW; }
+        return ctl_swap(&nmsw, wsw, pas, pbs);
     }
     if streq(argv(1), "select-layout") == 1 {
         let nml: [64] byte = 0;
