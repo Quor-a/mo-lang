@@ -900,7 +900,17 @@ fn render(c: i64) -> i64 {
     fws(" | focus "); fwn(load64(&FOC + ww * 8) + 1);
     if zo == 1 { fws(" | zoom"); }
     let zf: i64 = p0 + load64(&FOC + ww * 8);
-    if load64(&VIEW + zf * 8) > 0 { fws(" | view "); fwn(load64(&VIEW + zf * 8)); }
+    let vq: i64 = 0;
+    let vn: i64 = 0;
+    while vq < pn {
+        let pz: i64 = p0 + vq;
+        if load64(&VIEW + pz * 8) > 0 {
+            if vn == 0 { fws(" | view "); } else { fws(" "); }
+            fwn(vq + 1); fws(":"); fwn(load64(&VIEW + pz * 8));
+            vn = vn + 1;
+        }
+        vq = vq + 1;
+    }
     fws(" | ^b % \" o z [ ] q d c n p W ,\x1b[0m\x1b[K");
     let gr: i64 = load64(&GR + gslot(zf) * 8);
     let gc: i64 = load64(&GC + gslot(zf) * 8);
@@ -1264,12 +1274,17 @@ fn process_cmd(c: i64, s: i64, e: i64) -> i64 {
         if pn2 > 1 {
             let f2: i64 = p0 + load64(&FOC + ww * 8);
             let lst: i64 = p0 + pn2 - 1;
+            let fi2: i64 = load64(&FOC + ww * 8);
             cclose(load64(&PM + f2 * 8));
             store64(&PM + f2 * 8, 0);
-            if f2 != lst { mp_copy(lst, f2); }
+            let sh2: i64 = fi2;
+            while sh2 < pn2 - 1 {
+                mp_copy(p0 + sh2 + 1, p0 + sh2);
+                sh2 = sh2 + 1;
+            }
+            store64(&PM + lst * 8, 0);
             store64(&PN + ww * 8, pn2 - 1);
-            let fo2: i64 = load64(&FOC + ww * 8);
-            if fo2 >= pn2 - 1 { store64(&FOC + ww * 8, pn2 - 2); }
+            if fi2 > pn2 - 2 { store64(&FOC + ww * 8, pn2 - 2); }
             set_split_size();
             store64(&DIRTY, 1);
         }
