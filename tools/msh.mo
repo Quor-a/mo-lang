@@ -63,8 +63,141 @@ fn show_status() -> i64 {
 }
 
 # 内建命令：返回 1 表示已处理，0 表示交给外部程序
+var PLB: [1024] byte = 0;
+var PDB: [1536] byte = 0;
+
+# 内建名（`command -v` 用）
+fn is_builtin_nm(nm: i64) -> i64 {
+    let names: [24] i64 = 0;
+    let lst: [1024] byte = 0;
+    let k: i64 = 0;
+    while k < 24 {
+        store64(&names + k * 8, 0 - 1);
+        k = k + 1;
+    }
+    # 直接逐个比较，避免数组初始化的复杂度
+    if streq(nm, "echo") == 1 { return 1; }
+    if streq(nm, "printf") == 1 { return 1; }
+    if streq(nm, "test") == 1 { return 1; }
+    if streq(nm, "[") == 1 { return 1; }
+    if streq(nm, "export") == 1 { return 1; }
+    if streq(nm, "set") == 1 { return 1; }
+    if streq(nm, "unset") == 1 { return 1; }
+    if streq(nm, "shift") == 1 { return 1; }
+    if streq(nm, "trap") == 1 { return 1; }
+    if streq(nm, "exit") == 1 { return 1; }
+    if streq(nm, "cd") == 1 { return 1; }
+    if streq(nm, "pwd") == 1 { return 1; }
+    if streq(nm, "read") == 1 { return 1; }
+    if streq(nm, "alias") == 1 { return 1; }
+    if streq(nm, "command") == 1 { return 1; }
+    if streq(nm, "true") == 1 { return 1; }
+    if streq(nm, "false") == 1 { return 1; }
+    if streq(nm, "local") == 1 { return 1; }
+    return 0;
+}
+
+# PATH 查找：命中可执行返回 1 并写 dst
+fn path_lookup(nm: i64, dst: i64) -> i64 {
+    let n: i64 = strlen(nm);
+    if n == 0 { return 0; }
+    let slash: i64 = 0;
+    let q: i64 = 0;
+    while q < n {
+        if load8(nm + q) == 47 { slash = 1; }
+        q = q + 1;
+    }
+    if slash == 1 {
+        let fd0: i64 = syscall(2, nm, 0, 0, 0, 0, 0);
+        if fd0 >= 0 {
+            syscall(3, fd0, 0, 0, 0, 0, 0);
+            strcpy(dst, nm);
+            return 1;
+        }
+        return 0;
+    }
+    let got: i64 = 0;
+    let ei: i64 = 0;
+    while SH_ENV[ei] != 0 && got == 0 {
+        let ep: i64 = SH_ENV[ei];
+        if load8(ep) == 80 && load8(ep + 1) == 65 && load8(ep + 2) == 84 && load8(ep + 3) == 72 && load8(ep + 4) == 61 {
+            strcpy(&PLB, ep + 5);
+            got = 1;
+        }
+        ei = ei + 1;
+    }
+    if got == 0 {
+        strcpy(&PLB, "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    }
+    let i: i64 = 0;
+    let hit: i64 = 0;
+    while hit == 0 {
+        let seg: i64 = 0;
+        while load8(&PLB + i) != 0 && load8(&PLB + i) != 58 && seg < 1400 {
+            store8(&PDB + seg, load8(&PLB + i));
+            seg = seg + 1;
+            i = i + 1;
+        }
+        if seg > 0 {
+            store8(&PDB + seg, 47);
+            seg = seg + 1;
+            let k: i64 = 0;
+            while load8(nm + k) != 0 && seg < 1500 {
+                store8(&PDB + seg, load8(nm + k));
+                seg = seg + 1;
+                k = k + 1;
+            }
+            store8(&PDB + seg, 0);
+            let fd: i64 = syscall(2, &PDB, 0, 0, 0, 0, 0);
+            if fd >= 0 {
+                syscall(3, fd, 0, 0, 0, 0, 0);
+                strcpy(dst, &PDB);
+                hit = 1;
+            }
+        }
+        if hit == 0 {
+            if load8(&PLB + i) == 0 { return 0; }
+            i = i + 1;
+        }
+    }
+    return 1;
+}
+
 fn builtin(n: i64) -> i64 {
     let a0: i64 = TOKS[0];
+    if streq(a0, "command") == 1 {
+        if n > 1 {
+            if streq(TOKS[1], "-v") == 1 || streq(TOKS[1], "-V") == 1 {
+                if n > 2 {
+                    let cnm: i64 = TOKS[2];
+                    if is_builtin_nm(cnm) == 1 { print(cnm); print_nl(); LAST = 0; return 1; }
+                    if path_lookup(cnm, &PDB) == 1 { print(&PDB); print_nl(); LAST = 0; return 1; }
+                    LAST = 1;
+                    return 1;
+                }
+                LAST = 0;
+                return 1;
+            }
+            # command NAME ...：跳过函数查找，直接当外部命令/内建执行
+            let kc: i64 = 0;
+            while kc + 1 < n {
+                store64(&TOKS + kc * 8, load64(&TOKS + (kc + 1) * 8));
+                kc = kc + 1;
+            }
+            store64(&TOKS + (n - 1) * 8, 0);
+            n = n - 1;
+            if n > 0 {
+                if is_builtin_nm(TOKS[0]) == 1 {
+                    if builtin(n) == 1 { return 1; }
+                }
+                LAST = sh_run(&TOKS);
+                if LAST == 127 { print("msh: command not found\n"); }
+                return 1;
+            }
+        }
+        LAST = 0;
+        return 1;
+    }
     if streq(a0, "trap") == 1 {
         if n < 2 {
             if TRAPHAS == 1 { print(&TRAPEX); print_nl(); }
@@ -761,6 +894,8 @@ fn cmd_capture(cmd: i64, dst: i64) -> i64 {
         sh_close(fds[0]);
         sh_dup2(fds[1], 1);
         sh_close(fds[1]);
+        # $( ) 是子 shell：EXIT 陷阱不继承，否则捕获结果里会混进 trap 的输出
+        TRAPHAS = 0;
         run_script(cmd);
         if SH_OUTN > 0 { syscall(1, 1, SH_OUT, SH_OUTN, 0, 0, 0); }
         sh_exit(0);

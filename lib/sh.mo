@@ -240,7 +240,7 @@ fn sh_split(line: i64, toks: i64) -> i64 {
                         }
                         continue;
                     }
-                    if d == 36 && load8(line + i + 1) == 64 && SH_ARGN > 0 {
+                    if d == 36 && load8(line + i + 1) == 64 {
                         # $@ / "$@"：按位置参数严格展开成多个词
                         i = i + 2;
                         let ka: i64 = 0;
@@ -281,7 +281,7 @@ fn sh_split(line: i64, toks: i64) -> i64 {
                                     continue;
                                 }
                             }
-                            if load8(line + i) == 36 && load8(line + i + 1) == 64 && SH_ARGN > 0 {
+                            if load8(line + i) == 36 && load8(line + i + 1) == 64 {
                                 atin = 1;
                                 i = i + 2;
                                 let kb: i64 = 0;
