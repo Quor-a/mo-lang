@@ -2531,61 +2531,84 @@ fn probe_session(name: i64) -> i64 {
     return 0;
 }
 
-fn cmd_ls() -> i64 {
-    let rp: [64] byte = 0;
-    reg_path(&rp);
+# 会话列表的权威来源改成 pid 文件，而不是 /tmp/mux.sessions 这份缓存。
+# 真机现象是两种极端：要么残留幽灵行，要么超时杀进程后整张表批量消失 ——
+# 因为它是"整份重写"，写坏一次就丢一片。现在每次 list 都扫 /tmp/mux-*.pid，
+# 逐个校验 /proc/<pid> 是否还在，缓存文件只作为补充。
+var SCN: [4096] byte = 0;
+var SCC: i64 = 0;
 
-    let bf: [4096] byte = 0;
-    let f4: i64 = syscall(SN_OPEN, &rp, 0, 0, 0, 0, 0);
-    let n4: i64 = 0;
-    if f4 >= 0 { n4 = rd_full(f4, &bf, 4000); cclose(f4); }
-    print("会话：\n");
-    if n4 <= 0 { print("  (无)\n"); return 0; }
-    store8(&bf + n4, 0);
-    let s5: i64 = 0;
-    let i5: i64 = 0;
-    while i5 < n4 {
-        if load8(&bf + i5) == 10 {
-            let nm5: [64] byte = 0;
-            let q5: i64 = 0;
-            let j5: i64 = s5;
-            while j5 < i5 && load8(&bf + j5) != 9 && q5 < 63 {
-                store8(&nm5 + q5, load8(&bf + j5));
-                q5 = q5 + 1;
-                j5 = j5 + 1;
-            }
-            store8(&nm5 + q5, 0);
-            if q5 > 0 {
-                # 裸名行（无 TAB）是异常终止留下的残渣，直接清掉、不往列表里印
-                let ht5: i64 = 0;
-                let jh: i64 = s5;
-                while jh < i5 {
-                    if load8(&bf + jh) == 9 { ht5 = 1; }
-                    jh = jh + 1;
-                }
-                if ht5 == 0 { reg_del(&nm5); }
-                if ht5 == 1 {
-                let st5: i64 = probe_session(&nm5);
-                print("  ");
-                let j6: i64 = s5;
-                let tabc: i64 = 0;
-                while j6 < i5 {
-                    let c5: i64 = load8(&bf + j6);
-                    if c5 == 9 { if tabc == 0 { print("  win "); } else { print("  panes "); } tabc = tabc + 1; } else {
-                        let cb: [2] byte = 0;
-                        store8(&cb, c5);
-                        print(&cb);
-                    }
-                    j6 = j6 + 1;
-                }
-                if st5 == 2 { print("  (running)\n"); }
-                else if st5 == 1 { print("  (detached)\n"); }
-                else { print("  (stale)\n"); reg_del(&nm5); }
-                }
-            }
-            s5 = i5 + 1;
+fn pid_alive(pid: i64) -> i64 {
+    if pid <= 0 { return 0; }
+    let p: [64] byte = 0;
+    strcpy(&p, "/proc/");
+    cat_num(&p, pid);
+    let fd: i64 = syscall(SN_OPEN, &p, 0, 0, 0, 0, 0);
+    if fd >= 0 {
+        cclose(fd);
+        return 1;
+    }
+    return 0;
+}
+
+fn scan_pids() -> i64 {
+    SCC = 0;
+    if dir_open("/tmp") < 0 { return 0; }
+    let nn: [128] byte = 0;
+    while dir_next(&nn, 0) == 1 {
+        let ok: i64 = 1;
+        let l: i64 = strlen(&nn);
+        if l < 9 { ok = 0; }
+        if ok == 1 {
+            if load8(&nn) != 109 || load8(&nn + 1) != 117 || load8(&nn + 2) != 120 || load8(&nn + 3) != 45 { ok = 0; }
         }
-        i5 = i5 + 1;
+        if ok == 1 {
+            if load8(&nn + l - 4) != 46 || load8(&nn + l - 3) != 112 || load8(&nn + l - 2) != 105 || load8(&nn + l - 1) != 100 { ok = 0; }
+        }
+        if ok == 1 {
+            let nm: [64] byte = 0;
+            let k: i64 = 4;
+            let q: i64 = 0;
+            while k < l - 4 && q < 63 {
+                store8(&nm + q, load8(&nn + k));
+                q = q + 1;
+                k = k + 1;
+            }
+            store8(&nm + q, 0);
+            if q > 0 && SCC < 64 {
+                memcpy(&SCN + SCC * 64, &nm, q + 1);
+                SCC = SCC + 1;
+            }
+        }
+    }
+    dir_close();
+    return SCC;
+}
+
+fn cmd_ls() -> i64 {
+    let cnt: i64 = scan_pids();
+    print("会话：\n");
+    if cnt <= 0 { print("  (无)\n"); return 0; }
+    let k2: i64 = 0;
+    while k2 < cnt {
+        let nm5: i64 = &SCN + k2 * 64;
+        let pid: i64 = read_pid_file(nm5);
+        print("  ");
+        print(nm5);
+        if pid_alive(pid) == 1 {
+            let st5: i64 = probe_session(nm5);
+            if st5 == 2 { print("  (running)"); } else { print("  (detached)"); }
+        } else {
+            print("  (stale)");
+            let sp5: [128] byte = 0;
+            mux_path(nm5, &sp5);
+            let pp5: [128] byte = 0;
+            pid_path(nm5, &pp5);
+            syscall(SN_UNLINK, &sp5, 0, 0, 0, 0, 0);
+            syscall(SN_UNLINK, &pp5, 0, 0, 0, 0, 0);
+        }
+        print_nl();
+        k2 = k2 + 1;
     }
     return 0;
 }
