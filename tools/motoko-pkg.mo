@@ -413,15 +413,22 @@ fn s_prefix(s: i64, pre: i64) -> i64 {
     return 1;
 }
 
-fn is_mpk(nm: i64) -> i64 {
+# 包后缀长度：`.mpk` = 4，`.mpkg` = 5（真机仓库里的文件是 .mpkg，
+# 早先只认 .mpk 导致整个 repo 被扫成空目录），不是包 → 0
+fn mpk_ext(nm: i64) -> i64 {
     let l: i64 = 0;
     while load8(nm + l) != 0 { l = l + 1; }
-    if l < 5 { return 0; }
-    if load8(nm + l - 4) != 46 { return 0; }
-    if load8(nm + l - 3) != 109 { return 0; }
-    if load8(nm + l - 2) != 112 { return 0; }
-    if load8(nm + l - 1) != 107 { return 0; }
-    return 1;
+    if l >= 6 && load8(nm + l - 5) == 46 && load8(nm + l - 4) == 109
+       && load8(nm + l - 3) == 112 && load8(nm + l - 2) == 107
+       && load8(nm + l - 1) == 103 { return 5; }
+    if l >= 5 && load8(nm + l - 4) == 46 && load8(nm + l - 3) == 109
+       && load8(nm + l - 2) == 112 && load8(nm + l - 1) == 107 { return 4; }
+    return 0;
+}
+
+fn is_mpk(nm: i64) -> i64 {
+    if mpk_ext(nm) > 0 { return 1; }
+    return 0;
 }
 
 fn repo_find(prefix: i64, out: i64) -> i64 {
@@ -453,13 +460,42 @@ fn repo_best(prefix: i64, out: i64) -> i64 {
         if s_prefix(&nn, prefix) == 1 && is_mpk(&nn) == 1 {
             let nb: [128] byte = 0;
             let l: i64 = strlen(&nn);
-            memcpy(&nb, &nn, l - 4);
-            store8(&nb + (l - 4), 0);
+            let ex: i64 = mpk_ext(&nn);
+            memcpy(&nb, &nn, l - ex);
+            store8(&nb + (l - ex), 0);
             let nm: [128] byte = 0;
             let vr: [64] byte = 0;
             split_name(&nb, &nm, &vr);
             if hit == 0 || ver_cmp(&vr, &best) > 0 {
                 pj(&best, &vr, "");
+                pj3(out, &rd, "/", &nn);
+                hit = 1;
+            }
+        }
+    }
+    dir_close();
+    return hit;
+}
+
+# 按「包名 + 精确版本」在仓库里找同名 mpk：已装包才走这条，
+# 否则 repo 里存在更高版本时 info 会指向没装的那个（真机 3 号 bug）
+fn repo_find_exact(name: i64, ver: i64, out: i64) -> i64 {
+    let rd: [1024] byte = 0;
+    pj3(&rd, &ROOT, "/usr/lib/motoko/repo", "");
+    if dir_open(&rd) < 0 { return 0; }
+    let nn: [128] byte = 0;
+    let hit: i64 = 0;
+    while dir_next(&nn, 0) == 1 {
+        if is_mpk(&nn) == 1 {
+            let b: [128] byte = 0;
+            let l: i64 = strlen(&nn);
+            let ex: i64 = mpk_ext(&nn);
+            memcpy(&b, &nn, l - ex);
+            store8(&b + (l - ex), 0);
+            let nm: [128] byte = 0;
+            let vr: [64] byte = 0;
+            split_name(&b, &nm, &vr);
+            if strcmp(&nm, name) == 0 && strcmp(&vr, ver) == 0 {
                 pj3(out, &rd, "/", &nn);
                 hit = 1;
             }
@@ -813,10 +849,11 @@ fn s_has(s: i64, q: i64) -> i64 {
 fn fn_base(nn: i64, out: i64) -> i64 {
     let l: i64 = 0;
     while load8(nn + l) != 0 { l = l + 1; }
-    if l < 5 { return 0; }
-    memcpy(out, nn, l - 4);
-    store8(out + (l - 4), 0);
-    return l - 4;
+    let ex: i64 = mpk_ext(nn);
+    if ex == 0 { return 0; }
+    memcpy(out, nn, l - ex);
+    store8(out + (l - ex), 0);
+    return l - ex;
 }
 
 fn split_name(base: i64, name: i64, ver: i64) -> i64 {
@@ -1017,14 +1054,35 @@ fn cmd_info(name: i64) -> i64 {
     if fs_file_exists(name) == 1 {
         pj(&abs, name, "");
     } else {
-        let pre: [256] byte = 0;
-        pj(&pre, name, "-");
-        if repo_best(&pre, &abs) == 0 { print("仓库里没有这个包："); print(name); print_nl(); return 1; }
+        # 已装包先按 native.tsv 里的版本号定位，只有没装过才回退到仓库扫最高版本
+        let hitdb: i64 = 0;
+        let row: [2048] byte = 0;
+        if db_find(name, &row) == 1 {
+            let s1: i64 = 0;
+            while load8(&row + s1) != 0 && load8(&row + s1) != 9 { s1 = s1 + 1; }
+            let v0: i64 = s1 + 1;
+            let v1: i64 = v0;
+            while load8(&row + v1) != 0 && load8(&row + v1) != 9 { v1 = v1 + 1; }
+            if v1 > v0 {
+                let ver: [64] byte = 0;
+                memcpy(&ver, &row + v0, v1 - v0);
+                store8(&ver + (v1 - v0), 0);
+                hitdb = repo_find_exact(name, &ver, &abs);
+            }
+        }
+        if hitdb == 0 {
+            let pre: [256] byte = 0;
+            pj(&pre, name, "-");
+            if repo_best(&pre, &abs) == 0 { print("仓库里没有这个包："); print(name); print_nl(); return 1; }
+        }
     }
     let w: [1024] byte = 0;
     pj3(&w, &ROOT, "/tmp/mpki", "");
     rm_tree(&w);
     fs_mkdir_p(&w);
+    print("包文件: ");
+    print(&abs);
+    print_nl();
     let fd: i64 = fopen(&abs, 0, 0);
     if fd < 0 { print("打不开包文件\n"); return 1; }
     let mb: [2] byte = 0;
@@ -1047,9 +1105,6 @@ fn cmd_info(name: i64) -> i64 {
     let mf: [4096] byte = 0;
     let mn: i64 = read_file(&mfp, &mf, 4095);
     if mn <= 0 { print(".mpk 缺少 manifest\n"); return 1; }
-    print("包文件: ");
-    print(&abs);
-    print_nl();
     print(&mf);
     print_nl();
     rm_tree(&w);

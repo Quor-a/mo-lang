@@ -999,8 +999,18 @@ fn reg_add(name: i64) -> i64 {
             while k < nl { if load8(&old + s0 + k) != load8(name + k) { same = 0; } k = k + 1; }
             if load8(&old + s0 + nl) != 9 { same = 0; }
             if same == 0 {
-                let j: i64 = s0;
-                while j <= i0 { store8(&nw + q, load8(&old + j)); q = q + 1; j = j + 1; }
+                # 只保留真会话行（name<TAB>...）。异常终止的会话会在文件里留一条
+                # 裸名行，这些行原来被原样拷回，于是 kill-session 删不掉、list 一直显示幽灵
+                let ht: i64 = 0;
+                let jt: i64 = s0;
+                while jt < i0 {
+                    if load8(&old + jt) == 9 { ht = 1; }
+                    jt = jt + 1;
+                }
+                if ht == 1 {
+                    let j: i64 = s0;
+                    while j <= i0 { store8(&nw + q, load8(&old + j)); q = q + 1; j = j + 1; }
+                }
             }
             s0 = i0 + 1;
         }
@@ -1044,8 +1054,18 @@ fn reg_del(name: i64) -> i64 {
             while k < nl { if load8(&old + s0 + k) != load8(name + k) { same = 0; } k = k + 1; }
             if load8(&old + s0 + nl) != 9 { same = 0; }
             if same == 0 {
-                let j: i64 = s0;
-                while j <= i0 { store8(&nw + q, load8(&old + j)); q = q + 1; j = j + 1; }
+                # 只保留真会话行（name<TAB>...）。异常终止的会话会在文件里留一条
+                # 裸名行，这些行原来被原样拷回，于是 kill-session 删不掉、list 一直显示幽灵
+                let ht: i64 = 0;
+                let jt: i64 = s0;
+                while jt < i0 {
+                    if load8(&old + jt) == 9 { ht = 1; }
+                    jt = jt + 1;
+                }
+                if ht == 1 {
+                    let j: i64 = s0;
+                    while j <= i0 { store8(&nw + q, load8(&old + j)); q = q + 1; j = j + 1; }
+                }
             }
             s0 = i0 + 1;
         }
@@ -2536,6 +2556,15 @@ fn cmd_ls() -> i64 {
             }
             store8(&nm5 + q5, 0);
             if q5 > 0 {
+                # 裸名行（无 TAB）是异常终止留下的残渣，直接清掉、不往列表里印
+                let ht5: i64 = 0;
+                let jh: i64 = s5;
+                while jh < i5 {
+                    if load8(&bf + jh) == 9 { ht5 = 1; }
+                    jh = jh + 1;
+                }
+                if ht5 == 0 { reg_del(&nm5); }
+                if ht5 == 1 {
                 let st5: i64 = probe_session(&nm5);
                 print("  ");
                 let j6: i64 = s5;
@@ -2552,6 +2581,7 @@ fn cmd_ls() -> i64 {
                 if st5 == 2 { print("  (running)\n"); }
                 else if st5 == 1 { print("  (detached)\n"); }
                 else { print("  (stale)\n"); reg_del(&nm5); }
+                }
             }
             s5 = i5 + 1;
         }

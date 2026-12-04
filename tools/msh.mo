@@ -1500,6 +1500,66 @@ fn run_simple(line: i64) -> i64 {
         LAST = rc5;
         return rc5;
     }
+    # `2>file` / `2>>file`：fd 前缀式输出重定向。真机上 `ls /nonexist 2>/dev/null`
+    # 报 cannot access '2>'，就是因为这条以前只认裸 `>`。
+    let rf2: i64 = 0 - 1;
+    let rapp2: i64 = 0;
+    let rfd2: i64 = 2;
+    i = 0;
+    while i < n {
+        let tt2: i64 = TOKS[i];
+        let tl2: i64 = strlen(tt2);
+        if tl2 == 2 && load8(tt2) >= 48 && load8(tt2) <= 50 && load8(tt2 + 1) == 62 {
+            rf2 = i;
+            rfd2 = load8(tt2) - 48;
+            rapp2 = 0;
+        }
+        if tl2 == 3 && load8(tt2) >= 48 && load8(tt2) <= 50 && load8(tt2 + 1) == 62 && load8(tt2 + 2) == 62 {
+            rf2 = i;
+            rfd2 = load8(tt2) - 48;
+            rapp2 = 1;
+        }
+        i = i + 1;
+    }
+    if rf2 >= 0 && rf2 + 1 < n {
+        let pth2: i64 = TOKS[rf2 + 1];
+        let fl2: i64 = 577;
+        if rapp2 == 1 { fl2 = 1089; }
+        let fdo2: i64 = syscall(2, pth2, fl2, 420, 0, 0);
+        if fdo2 < 0 {
+            print("msh: cannot open ");
+            print(pth2);
+            print_nl();
+            LAST = 1;
+            return 1;
+        }
+        let savo2: i64 = syscall(32, rfd2, 0, 0, 0, 0, 0);
+        sh_dup2(fdo2, rfd2);
+        let k9: i64 = rf2;
+        while k9 + 2 < n {
+            store64(&TOKS + k9 * 8, load64(&TOKS + (k9 + 2) * 8));
+            k9 = k9 + 1;
+        }
+        store64(&TOKS + (n - 2) * 8, 0);
+        n = n - 2;
+        let rc9: i64 = 0;
+        if n > 0 {
+            let fk9: i64 = sm_find_func(TOKS[0]);
+            if fk9 >= 0 { rc9 = sm_call(fk9, n); }
+            else if builtin(n) == 1 { rc9 = LAST; }
+            else {
+                rc9 = sh_run(&TOKS);
+                if rc9 == 127 { print("msh: command not found\n"); }
+            }
+        }
+        if savo2 >= 0 {
+            sh_dup2(savo2, rfd2);
+            syscall(3, savo2, 0, 0, 0, 0, 0);
+        }
+        syscall(3, fdo2, 0, 0, 0, 0, 0);
+        LAST = rc9;
+        return rc9;
+    }
     let red: i64 = 0 - 1;
     let app: i64 = 0;
     i = 0;
@@ -2790,6 +2850,7 @@ fn main() -> i64 {
     sh_setenv("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
     sh_setenv("HOME=/root");
     sh_setenv("SHELL=msh");
+    sh_setenv("0=msh");
     let cw0: i64 = sh_getcwd();
     if cw0 != 0 {
         str_cat2(&PB, "PWD=", cw0);
@@ -2803,7 +2864,11 @@ fn main() -> i64 {
 
     # msh -c "cmd"：脚本模式，直接把一整行交给同一套解析
     if argc() == 2 {
-        if load8(argv(1)) != 45 { return run_file(argv(1)); }
+        if load8(argv(1)) != 45 {
+            str_cat2(&PB, "0=", argv(1));
+            sh_setenv(&PB);
+            return run_file(argv(1));
+        }
     }
 
     if argc() > 2 {
