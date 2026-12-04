@@ -40,6 +40,15 @@ var GSN: [8] i64 = 0;
 var CSB: [8192] byte = 0;
 var CSC: [4096] byte = 0;
 var RDB: [4096] byte = 0;
+# ${var...} 参数展开缓冲
+var PAB: [1024] byte = 0;
+var PBV: [1024] byte = 0;
+var PBT: [1024] byte = 0;
+var PBS: [1024] byte = 0;
+var PBQ: [1024] byte = 0;
+# trap：EXIT 陷阱命令（信号陷阱只记录不安装 handler）
+var TRAPEX: [1024] byte = 0;
+var TRAPHAS: i64 = 0;
 # break/continue 计数器：每穿过一层循环减一
 var BRKL: i64 = 0;
 var CNTL: i64 = 0;
@@ -56,7 +65,33 @@ fn show_status() -> i64 {
 # 内建命令：返回 1 表示已处理，0 表示交给外部程序
 fn builtin(n: i64) -> i64 {
     let a0: i64 = TOKS[0];
+    if streq(a0, "trap") == 1 {
+        if n < 2 {
+            if TRAPHAS == 1 { print(&TRAPEX); print_nl(); }
+            LAST = 0;
+            return 1;
+        }
+        let act: i64 = TOKS[1];
+        if streq(act, "-p") == 1 {
+            if TRAPHAS == 1 { print("trap -- '"); print(&TRAPEX); print("' EXIT"); print_nl(); }
+            LAST = 0;
+            return 1;
+        }
+        let sig: i64 = TOKS[n - 1];
+        if streq(sig, "EXIT") == 1 || streq(sig, "0") == 1 {
+            if streq(act, "-") == 1 { TRAPHAS = 0; }
+            else { strcpy(&TRAPEX, act); TRAPHAS = 1; }
+        }
+        LAST = 0;
+        return 1;
+    }
     if streq(a0, "exit") == 1 {
+        # 退出前先跑 EXIT 陷阱
+        if TRAPHAS == 1 {
+            TRAPHAS = 0;
+            let tr: i64 = &TRAPEX;
+            run_script(tr);
+        }
         if n > 1 { sh_exit(atoi(TOKS[1])); }
         sh_exit(LAST);
         return 1;
@@ -748,6 +783,238 @@ fn cmd_capture(cmd: i64, dst: i64) -> i64 {
     return n;
 }
 
+# 找 `${ ... }` 的配对 `}`（内部还能嵌套 ${}）
+fn find_brace(src: i64, start: i64) -> i64 {
+    let d: i64 = 1;
+    let i: i64 = start;
+    while load8(src + i) != 0 {
+        let c: i64 = load8(src + i);
+        if c == 36 && load8(src + i + 1) == 123 {
+            d = d + 1;
+            i = i + 1;
+        }
+        else if c == 125 {
+            d = d - 1;
+            if d == 0 { return i; }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pe_name(ins: i64, from: i64) -> i64 {
+    let i: i64 = from;
+    while ar_name_ch(load8(ins + i)) == 1 { i = i + 1; }
+    return i;
+}
+
+# 返回要删掉的前缀字节数：最短匹配取第一个命中的长度，最长匹配取最后一个
+fn rm_prefix_len(val: i64, pat: i64, longest: i64) -> i64 {
+    let n: i64 = strlen(val);
+    let best: i64 = 0 - 1;
+    let k: i64 = 0;
+    let go: i64 = 1;
+    while k <= n && go == 1 {
+        let q: i64 = 0;
+        while q < k { store8(&PBQ + q, load8(val + q)); q = q + 1; }
+        store8(&PBQ + k, 0);
+        if fnmatch(pat, &PBQ) == 1 {
+            best = k;
+            if longest == 0 { go = 0; }
+        }
+        k = k + 1;
+    }
+    if best < 0 { return 0; }
+    return best;
+}
+
+fn rm_suffix_len(val: i64, pat: i64, longest: i64) -> i64 {
+    let n: i64 = strlen(val);
+    let best: i64 = 0 - 1;
+    let k: i64 = 0;
+    let go: i64 = 1;
+    while k <= n && go == 1 {
+        let q: i64 = 0;
+        while q < k { store8(&PBQ + q, load8(val + n - k + q)); q = q + 1; }
+        store8(&PBQ + k, 0);
+        if fnmatch(pat, &PBQ) == 1 {
+            best = k;
+            if longest == 0 { go = 0; }
+        }
+        k = k + 1;
+    }
+    if best < 0 { return 0; }
+    return best;
+}
+
+fn param_expand(ins: i64, dst: i64) -> i64 {
+    let l: i64 = strlen(ins);
+    if l == 0 { store8(dst, 0); return 0; }
+    # ${#name} 取长度
+    if load8(ins) == 35 && l > 1 {
+        if ar_name_ch(load8(ins + 1)) == 1 {
+            let ne: i64 = pe_name(ins, 1);
+            let nl: i64 = ne - 1;
+            memcpy(&NB, ins + 1, nl);
+            store8(&NB + nl, 0);
+            let r: i64 = env_get(&NB, &PBV);
+            if r < 0 { r = 0; }
+            return put_i64(dst, r);
+        }
+    }
+    let ne2: i64 = pe_name(ins, 0);
+    let nl2: i64 = ne2;
+    memcpy(&NB, ins, nl2);
+    store8(&NB + nl2, 0);
+    let r2: i64 = env_get(&NB, &PBV);
+    # env_get 未命中返回 -1，必须夹成 0 —— 否则 memcpy(dst, ..., -1) 会把整片缓冲覆写
+    if r2 < 0 { r2 = 0; }
+    if ne2 >= l {
+        memcpy(dst, &PBV, r2);
+        store8(dst + r2, 0);
+        return r2;
+    }
+    let i2: i64 = ne2;
+    let colon: i64 = 0;
+    if load8(ins + i2) == 58 { colon = 1; i2 = i2 + 1; }
+    if i2 >= l {
+        memcpy(dst, &PBV, r2);
+        store8(dst + r2, 0);
+        return r2;
+    }
+    # ${var:off} / ${var:off:len} 子串（冒号后是数字或负号）
+    if colon == 1 {
+        let c3: i64 = load8(ins + i2);
+        let c4: i64 = load8(ins + i2 + 1);
+        # 负偏移只认 `-` 后紧跟数字，否则会把 `${a:-def}` 的 `:-` 当成 ${a:-1} 的子串
+        if (c3 >= 48 && c3 <= 57) || (c3 == 45 && c4 >= 48 && c4 <= 57) {
+            let off: i64 = 0;
+            let neg: i64 = 0;
+            if c3 == 45 { neg = 1; i2 = i2 + 1; }
+            while i2 < l && load8(ins + i2) >= 48 && load8(ins + i2) <= 57 {
+                off = off * 10 + load8(ins + i2) - 48;
+                i2 = i2 + 1;
+            }
+            if neg == 1 { off = 0 - off; }
+            let lnl: i64 = 0 - 1;
+            if i2 < l && load8(ins + i2) == 58 {
+                i2 = i2 + 1;
+                lnl = 0;
+                while i2 < l && load8(ins + i2) >= 48 && load8(ins + i2) <= 57 {
+                    lnl = lnl * 10 + load8(ins + i2) - 48;
+                    i2 = i2 + 1;
+                }
+            }
+            let st: i64 = off;
+            if off < 0 {
+                st = r2 + off;
+                if st < 0 { st = 0; }
+            }
+            if st > r2 { st = r2; }
+            let cnt: i64 = r2 - st;
+            if lnl >= 0 && lnl < cnt { cnt = lnl; }
+            memcpy(dst, &PBV + st, cnt);
+            store8(dst + cnt, 0);
+            return cnt;
+        }
+    }
+    let op: i64 = load8(ins + i2);
+    let olen: i64 = 1;
+    if (op == 35 || op == 37) && load8(ins + i2 + 1) == op { olen = 2; }
+    let arg: i64 = i2 + olen;
+    # 默认/替代值：先拷出来再展开（里面可再含 $）
+    let q: i64 = 0;
+    while arg + q < l {
+        store8(&PBT + q, load8(ins + arg + q));
+        q = q + 1;
+    }
+    store8(&PBT + q, 0);
+    expand_into(&PBT, &PBS);
+    let empty: i64 = 0;
+    if r2 == 0 { empty = 1; }
+    if colon == 1 { if r2 == 0 { empty = 1; } } else { if r2 == 0 { empty = 1; } }
+    if op == 45 {
+        # ${var-x} / ${var:-x}
+        if empty == 1 {
+            let rl: i64 = strlen(&PBS);
+            memcpy(dst, &PBS, rl);
+            store8(dst + rl, 0);
+            return rl;
+        }
+        memcpy(dst, &PBV, r2);
+        store8(dst + r2, 0);
+        return r2;
+    }
+    if op == 61 {
+        # ${var:=x}：空/未设就赋值
+        if empty == 1 {
+            let kk: i64 = 0;
+            while kk < nl2 { store8(&PBQ + kk, load8(ins + kk)); kk = kk + 1; }
+            store8(&PBQ + kk, 61);
+            kk = kk + 1;
+            let sl: i64 = strlen(&PBS);
+            let ss: i64 = 0;
+            while ss < sl { store8(&PBQ + kk, load8(&PBS + ss)); kk = kk + 1; ss = ss + 1; }
+            store8(&PBQ + kk, 0);
+            sh_setenv(&PBQ);
+            memcpy(dst, &PBS, sl);
+            store8(dst + sl, 0);
+            return sl;
+        }
+        memcpy(dst, &PBV, r2);
+        store8(dst + r2, 0);
+        return r2;
+    }
+    if op == 43 {
+        # ${var:+x}：非空才用 x
+        if empty == 0 {
+            let rl2: i64 = strlen(&PBS);
+            memcpy(dst, &PBS, rl2);
+            store8(dst + rl2, 0);
+            return rl2;
+        }
+        store8(dst, 0);
+        return 0;
+    }
+    if op == 63 {
+        if empty == 1 {
+            print("msh: ");
+            print(&NB);
+            print(": ");
+            print(&PBS);
+            print("
+");
+            store8(dst, 0);
+            LAST = 1;
+            return 0;
+        }
+        memcpy(dst, &PBV, r2);
+        store8(dst + r2, 0);
+        return r2;
+    }
+    if op == 35 {
+        # ${var#pat} / ${var##pat}
+        let cut: i64 = rm_prefix_len(&PBV, &PBT, olen - 1);
+        let rl3: i64 = r2 - cut;
+        if rl3 < 0 { rl3 = 0; }
+        memcpy(dst, &PBV + cut, rl3);
+        store8(dst + rl3, 0);
+        return rl3;
+    }
+    if op == 37 {
+        # ${var%pat} / ${var%%pat}
+        let cut2: i64 = rm_suffix_len(&PBV, &PBT, olen - 1);
+        let rl4: i64 = r2 - cut2;
+        if rl4 < 0 { rl4 = 0; }
+        memcpy(dst, &PBV, rl4);
+        store8(dst + rl4, 0);
+        return rl4;
+    }
+    memcpy(dst, &PBV, r2);
+    store8(dst + r2, 0);
+    return r2;
+}
+
 fn put_args(dst: i64) -> i64 {
     let o: i64 = 0;
     let k: i64 = 0;
@@ -780,6 +1047,20 @@ fn expand_into(src: i64, dst: i64) -> i64 {
             } else if load8(src + i + 1) == 35 {
                 o = o + put_i64(dst + o, ARGC);
                 i = i + 2;
+            } else if load8(src + i + 1) == 123 {
+                let close: i64 = find_brace(src, i + 2);
+                if close < 0 {
+                    store8(dst + o, load8(src + i));
+                    o = o + 1;
+                    i = i + 1;
+                } else {
+                    let nl: i64 = close - (i + 2);
+                    if nl > 1000 { nl = 1000; }
+                    memcpy(&PAB, src + i + 2, nl);
+                    store8(&PAB + nl, 0);
+                    o = o + param_expand(&PAB, dst + o);
+                    i = close + 1;
+                }
             } else if load8(src + i + 1) == 40 {
                 if load8(src + i + 2) == 40 {
                     # $(( ... )) 算术：内层从 i+3 开始，先找 expr 自己的 `)`，再吃掉外层的
@@ -943,6 +1224,7 @@ fn is_assign(t: i64) -> i64 {
 }
 
 fn run_simple(line: i64) -> i64 {
+    sh_set_args(ARGC, &ARGV);
     let n: i64 = sh_expand(sh_split(line, &TOKS));
     if n == 0 { return 0; }
 
@@ -961,6 +1243,61 @@ fn run_simple(line: i64) -> i64 {
         return LAST;
     }
 
+    # `1>&2` / `>&2` / `2>&1`：fd 复制式重定向（dup2 后执行，再恢复）
+    let rd: i64 = 0 - 1;
+    let rsrc: i64 = 1;
+    i = 0;
+    while i < n {
+        if streq(TOKS[i], "1>&2") == 1 { rd = i; rsrc = 1; }
+        if streq(TOKS[i], ">&2") == 1 { rd = i; rsrc = 1; }
+        if streq(TOKS[i], "2>&1") == 1 { rd = i; rsrc = 2; }
+        i = i + 1;
+    }
+    if rd >= 0 {
+        let dstf: i64 = 2;
+        if rsrc == 2 { dstf = 1; }
+        let savefd: i64 = syscall(32, rsrc, 0, 0, 0, 0, 0);
+        sh_dup2(dstf, rsrc);
+        let k5: i64 = rd;
+        while k5 + 1 < n {
+            store64(&TOKS + k5 * 8, load64(&TOKS + (k5 + 1) * 8));
+            k5 = k5 + 1;
+        }
+        store64(&TOKS + (n - 1) * 8, 0);
+        n = n - 1;
+        let rc5: i64 = 0;
+        if n > 0 {
+            if is_assign(TOKS[0]) == 1 {
+                expand_into(TOKS[0], &AB);
+                sh_setenv(&AB);
+                rc5 = 0;
+            } else {
+                let fk5: i64 = sm_find_func(TOKS[0]);
+                if fk5 >= 0 { rc5 = sm_call(fk5, n); }
+                else {
+                    n = try_glob(n);
+                    UO = 0;
+                    let u5: i64 = 0;
+                    while u5 < n {
+                        store64(&TOKS + u5 * 8, unq(TOKS[u5]));
+                        u5 = u5 + 1;
+                    }
+                    if builtin(n) == 1 { rc5 = LAST; }
+                    else {
+                        rc5 = sh_run(&TOKS);
+                        if rc5 == 127 { print("msh: command not found\n"); }
+                        else { if rc5 == 126 { print("msh: cannot exec\n"); } }
+                    }
+                }
+            }
+        }
+        if savefd >= 0 {
+            sh_dup2(savefd, rsrc);
+            syscall(3, savefd, 0, 0, 0, 0, 0);
+        }
+        LAST = rc5;
+        return rc5;
+    }
     let red: i64 = 0 - 1;
     let app: i64 = 0;
     i = 0;
@@ -972,6 +1309,27 @@ fn run_simple(line: i64) -> i64 {
     if red >= 0 {
         let path: i64 = TOKS[red + 1];
         store64(&TOKS + red * 8, 0);
+        # 函数在重定向下要留在本进程里跑：sh_redirect_out 是 fork+exec，认不出函数
+        let fkr: i64 = sm_find_func(TOKS[0]);
+        if fkr >= 0 {
+            let k6: i64 = red;
+            while k6 + 2 < n {
+                store64(&TOKS + k6 * 8, load64(&TOKS + (k6 + 2) * 8));
+                k6 = k6 + 1;
+            }
+            store64(&TOKS + (n - 2) * 8, 0);
+            n = n - 2;
+            let flags6: i64 = 577;
+            if app == 1 { flags6 = 1089; }
+            let fd6: i64 = syscall(2, path, flags6, 420, 0, 0);
+            let sav6: i64 = syscall(32, 1, 0, 0, 0, 0, 0);
+            if fd6 >= 0 { sh_dup2(fd6, 1); }
+            let rc6: i64 = sm_call(fkr, n);
+            if sav6 >= 0 { sh_dup2(sav6, 1); syscall(3, sav6, 0, 0, 0, 0, 0); }
+            if fd6 >= 0 { syscall(3, fd6, 0, 0, 0, 0, 0); }
+            LAST = rc6;
+            return rc6;
+        }
         LAST = sh_redirect_out(&TOKS, path, app);
         return LAST;
     }
@@ -1320,28 +1678,42 @@ fn sm_lsplit(p: i64, a: i64, b: i64) -> i64 {
     let i: i64 = a;
     let sq: i64 = 0;
     let dq: i64 = 0;
+    let pd: i64 = 0;
     while i < b {
         let c: i64 = load8(p + i);
         if c == 39 { if dq == 0 { sq = 1 - sq; } }
         else if c == 34 { if sq == 0 { dq = 1 - dq; } }
-        else if c == 59 && sq == 0 && dq == 0 {
-            let j: i64 = i + 1;
-            while j < b && (load8(p + j) == 32 || load8(p + j) == 9) { j = j + 1; }
-            let kl: i64 = sm_kwlen(p, b, j);
-            if kl > 0 {
-                sm_emit(p, seg, i);
-                let after: i64 = 0;
-                if sm_at(p, b, j, "then") == 1 { after = 1; }
-                if sm_at(p, b, j, "do") == 1 { after = 1; }
-                if sm_at(p, b, j, "else") == 1 { after = 1; }
-                if after == 1 {
-                    # 关键字单独成段，其后内容继续按 ; 切（不能直接跳到下一个分号，
-                    # 否则 `then echo yes; fi` 里的 `echo yes` 会被整段吞掉）
-                    sm_emit(p, j, j + kl);
-                    seg = j + kl;
-                    i = j + kl - 1;
-                } else {
-                    seg = j;
+        else if sq == 0 && dq == 0 {
+            if c == 40 { pd = pd + 1; }
+            else if c == 41 { if pd > 0 { pd = pd - 1; } }
+            else if c == 59 && pd == 0 {
+                # `;;` `;&` `;;&` 不是命令分隔符；括号内（$( ) / $(( )) / 子 shell）的 ; 也不拆
+                let pv: i64 = 0;
+                let nv: i64 = 0;
+                if i > a { pv = load8(p + i - 1); }
+                if i + 1 < b { nv = load8(p + i + 1); }
+                if pv != 59 && pv != 38 && nv != 59 && nv != 38 {
+                    let j: i64 = i + 1;
+                    while j < b && (load8(p + j) == 32 || load8(p + j) == 9) { j = j + 1; }
+                    let kl: i64 = sm_kwlen(p, b, j);
+                    if kl > 0 {
+                        sm_emit(p, seg, i);
+                        let after: i64 = 0;
+                        if sm_at(p, b, j, "then") == 1 { after = 1; }
+                        if sm_at(p, b, j, "do") == 1 { after = 1; }
+                        if sm_at(p, b, j, "else") == 1 { after = 1; }
+                        if after == 1 {
+                            # 关键字单独成段，其后内容继续按 ; 切
+                            sm_emit(p, j, j + kl);
+                            seg = j + kl;
+                            i = j + kl - 1;
+                        } else {
+                            seg = j;
+                        }
+                    } else {
+                        sm_emit(p, seg, i);
+                        seg = j;
+                    }
                 }
             }
         }
@@ -1358,6 +1730,24 @@ fn sm_split(src: i64, n: i64) -> i64 {
     while 1 {
         let c: i64 = 0;
         if i < n { c = load8(src + i); }
+        # 行尾是 `|` `||` `&&`（或单个 `&`）时是续行：不切段，把换行当空格吞掉
+        if c == 10 && i < n {
+            let qq: i64 = i - 1;
+            while qq >= st && (load8(src + qq) == 32 || load8(src + qq) == 9 || load8(src + qq) == 13) { qq = qq - 1; }
+            if qq >= st {
+                let ec: i64 = load8(src + qq);
+                if ec == 124 || ec == 38 {
+                    # 续行后面是 `{` 块时不能并进来：块要作为独立段交给 sm_block
+                    let nx: i64 = i + 1;
+                    while nx < n && (load8(src + nx) == 32 || load8(src + nx) == 9) { nx = nx + 1; }
+                    if nx < n && load8(src + nx) != 123 {
+                        store8(src + i, 32);
+                        i = i + 1;
+                        continue;
+                    }
+                }
+            }
+        }
         if i >= n || c == 10 {
             let a: i64 = st;
             let b: i64 = i;
@@ -1492,7 +1882,7 @@ fn sm_func_head(p: i64, a: i64, b: i64) -> i64 {
     if load8(p + i) != 41 { return 0 - 1; }
     i = i + 1;
     while i < b && (load8(p + i) == 32 || load8(p + i) == 9) { i = i + 1; }
-    if i >= b { return 0 - 1; }
+    if i >= b { return 0 - 2; }   # 函数头单独一行，`{` 在下一段
     if load8(p + i) != 123 { return 0 - 1; }
     return i;
 }
@@ -1611,17 +2001,34 @@ fn sm_func_def(i: i64) -> i64 {
     let p: i64 = SMLN[i];
     let l: i64 = SMLL[i];
     let hb: i64 = sm_func_head(p, 0, l);
-    if hb < 0 { return 0; }
-    if hb + 1 < l { sm_lsplit(p, hb + 1, l); }
+    if hb == 0 - 1 { return 0; }
+    if hb == 0 - 2 {
+        # name() 单独一行 + 下一行 `{`（POSIX 允许），函数体从下一段开始
+        if i + 1 >= SMN { return 0; }
+        let np: i64 = load64(&SMLN + (i + 1) * 8);
+        let nl: i64 = load64(&SMLL + (i + 1) * 8);
+        let k2: i64 = 0;
+        while k2 < nl && (load8(np + k2) == 32 || load8(np + k2) == 9) { k2 = k2 + 1; }
+        if k2 >= nl { return 0; }
+        if load8(np + k2) != 123 { return 0; }
+        if k2 + 1 < nl { sm_lsplit(np, k2 + 1, nl); }
+        hb = 0 - 3;
+    }
+    if hb >= 0 && hb + 1 < l { sm_lsplit(p, hb + 1, l); }
     let ni: i64 = 0;
     while ni < l && name_char(load8(p + ni)) == 1 { ni = ni + 1; }
-    let j: i64 = i + 1;
+    # hb=-3 表示 `{` 单独占一段（函数头另起一行），扫描要跳过这个 `{`
+    let sj: i64 = i + 1;
+    if hb == 0 - 3 { sj = i + 2; }
+    let j: i64 = sj;
     let e: i64 = 0 - 1;
     # 函数体里可能还有 `{ ... }` 块，它的 `}` 不是函数结束，要按深度配对
     let bd: i64 = 0;
     while j < SMN && e < 0 {
-        if sm_first(SMLN[j], SMLL[j], "{") == 1 { bd = bd + 1; }
-        else if sm_first(SMLN[j], SMLL[j], "}") == 1 {
+        # 直接看段首字节：sm_first 的词边界规则对 `}` 这种单符号段不可靠
+        let cj: i64 = load8(SMLN[j]);
+        if cj == 123 { bd = bd + 1; }
+        else if cj == 125 {
             if bd > 0 { bd = bd - 1; }
             else { e = j; }
         }
@@ -1967,7 +2374,24 @@ fn sm_exec(i0: i64, upto: i64) -> i64 {
             let p: i64 = SMLN[i];
             let l: i64 = SMLL[i];
             if sm_func_def(i) == 1 { i = SMNX; }
-            else if sm_first(p, l, "{") == 1 { sm_block(i, upto); i = SMNX + 1; }
+            else if sm_first(p, l, "{") == 1 {
+                # `A ||` / `A &&` 独占一行时，紧随的 `{ ... }` 是它的右操作数，按上一条状态决定跑不跑
+                let runb: i64 = 1;
+                if i > i0 {
+                    let pi: i64 = i - 1;
+                    let pp: i64 = load64(&SMLN + pi * 8);
+                    let qb: i64 = load64(&SMLL + pi * 8) - 1;
+                    while qb >= 0 && (load8(pp + qb) == 32 || load8(pp + qb) == 9) { qb = qb - 1; }
+                    if qb >= 0 {
+                        let ce: i64 = load8(pp + qb);
+                        # `||` 的右操作数只在左边失败时执行；`&&` 只在左边成功时执行
+                        if ce == 124 { if LAST == 0 { runb = 0; } }
+                        else if ce == 38 { if LAST != 0 { runb = 0; } }
+                    }
+                }
+                if runb == 1 { sm_block(i, upto); }
+                i = SMNX + 1;
+            }
             else if sm_first(p, l, "(") == 1 { sm_shell(i, upto); i = SMNX + 1; }
             else if sm_first(p, l, "break") == 1 {
                 let of2: i64 = sm_after(p, l, "break");
@@ -2067,6 +2491,11 @@ fn run_script(s: i64) -> i64 {
     sm_split(s, n);
     SMNX = 0;
     sm_exec(0, SMN);
+    if TRAPHAS == 1 {
+        TRAPHAS = 0;
+        let tr: i64 = &TRAPEX;
+        run_script(tr);
+    }
     return LAST;
 }
 

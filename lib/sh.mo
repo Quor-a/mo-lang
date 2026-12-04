@@ -19,6 +19,21 @@ import "heap.mo";
 import "mem.mo";
 import "dir.mo";
 
+# 位置参数（由 msh 在每次分词前注入）：`$@` 要展开成多个词，而不是一个空格拼接的词
+var SH_ARGN: i64 = 0;
+var SH_ARGV: [64] i64 = 0;
+
+fn sh_set_args(n: i64, arr: i64) -> i64 {
+    SH_ARGN = n;
+    if SH_ARGN > 64 { SH_ARGN = 64; }
+    let k: i64 = 0;
+    while k < SH_ARGN {
+        store64(&SH_ARGV + k * 8, load64(arr + k * 8));
+        k = k + 1;
+    }
+    return 0;
+}
+
 # ---------------------------------------------------------------- 常量
 var SH_PATH: [512] byte = 0;      # 可执行文件搜索路径
 
@@ -200,6 +215,7 @@ fn sh_split(line: i64, toks: i64) -> i64 {
             if c == 9 { i = i + 1; }
             else {
                 let j: i64 = 0;
+                let atin: i64 = 0;
                 while load8(line + i) != 0 {
                     let d: i64 = load8(line + i);
                     if d == 32 { break; }
@@ -224,10 +240,70 @@ fn sh_split(line: i64, toks: i64) -> i64 {
                         }
                         continue;
                     }
+                    if d == 36 && load8(line + i + 1) == 64 && SH_ARGN > 0 {
+                        # $@ / "$@"：按位置参数严格展开成多个词
+                        i = i + 2;
+                        let ka: i64 = 0;
+                        while ka < SH_ARGN {
+                            let ap: i64 = load64(&SH_ARGV + ka * 8);
+                            let qa: i64 = 0;
+                            if ap != 0 {
+                                while load8(ap + qa) != 0 {
+                                    store8(&buf + j, load8(ap + qa));
+                                    j = j + 1;
+                                    qa = qa + 1;
+                                }
+                            }
+                            store8(&buf + j, 0);
+                            if n < 63 { store64(toks + n * 8, str_dup(&buf)); n = n + 1; }
+                            j = 0;
+                            ka = ka + 1;
+                        }
+                        continue;
+                    }
                     if d == 34 {                      # 双引号
                         i = i + 1;
                         while load8(line + i) != 34 {
                             if load8(line + i) == 0 { break; }
+                            if load8(line + i) == 92 {
+                                let nb3: i64 = load8(line + i + 1);
+                                if nb3 == 36 {
+                                    # 双引号里的 \$ 是字面 $，用占位符挡住后续展开
+                                    store8(&buf + j, 31);
+                                    j = j + 1;
+                                    i = i + 2;
+                                    continue;
+                                }
+                                if nb3 == 34 || nb3 == 92 || nb3 == 96 || nb3 == 10 {
+                                    store8(&buf + j, nb3);
+                                    j = j + 1;
+                                    i = i + 2;
+                                    continue;
+                                }
+                            }
+                            if load8(line + i) == 36 && load8(line + i + 1) == 64 && SH_ARGN > 0 {
+                                atin = 1;
+                                i = i + 2;
+                                let kb: i64 = 0;
+                                while kb < SH_ARGN {
+                                    let bp: i64 = load64(&SH_ARGV + kb * 8);
+                                    if bp != 0 {
+                                        let qb: i64 = 0;
+                                        while load8(bp + qb) != 0 {
+                                            store8(&buf + j, load8(bp + qb));
+                                            j = j + 1;
+                                            qb = qb + 1;
+                                        }
+                                    }
+                                    if kb + 1 < SH_ARGN {
+                                        store8(&buf + j, 0);
+                                        if n < 63 { store64(toks + n * 8, str_dup(&buf)); n = n + 1; }
+                                        j = 0;
+                                    }
+                                    kb = kb + 1;
+                                }
+                                continue;
+                            }
                             store8(&buf + j, load8(line + i));
                             j = j + 1;
                             i = i + 1;
@@ -264,10 +340,13 @@ fn sh_split(line: i64, toks: i64) -> i64 {
                     }
                 }
                 store8(&buf + j, 0);
-                if n < 63 {
-                    let d2: i64 = str_dup(&buf);
-                    store64(toks + n * 8, d2);
-                    n = n + 1;
+                # `"$@"` 且没有位置参数时展开为空，不能留下空 token
+                if j > 0 || atin == 0 {
+                    if n < 63 {
+                        let d2: i64 = str_dup(&buf);
+                        store64(toks + n * 8, d2);
+                        n = n + 1;
+                    }
                 }
             }
         }
