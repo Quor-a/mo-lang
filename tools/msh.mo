@@ -1374,10 +1374,62 @@ fn run_simple(line: i64) -> i64 {
         i = i + 1;
     }
     if p > 0 {
+        # 管道左段的 `N>file`（真机 `ls /nonexist 2>/dev/null | wc -l` 会把 `2>`
+        # 当文件名传下去）。左段不走 run_simple，所以在这里先 dup2 到 fd2，
+        # 再把这俩 token 从左段删掉 —— `|` 与右段随整体左移 2 格。
+        let rq: i64 = 0 - 1;
+        let rqa: i64 = 0;
+        let rqf: i64 = 2;
+        let qi: i64 = 0;
+        while qi < p {
+            let tq: i64 = TOKS[qi];
+            let tlq: i64 = strlen(tq);
+            if tlq == 2 && load8(tq) >= 48 && load8(tq) <= 50 && load8(tq + 1) == 62 {
+                rq = qi;
+                rqf = load8(tq) - 48;
+                rqa = 0;
+            }
+            if tlq == 3 && load8(tq) >= 48 && load8(tq) <= 50 && load8(tq + 1) == 62 && load8(tq + 2) == 62 {
+                rq = qi;
+                rqf = load8(tq) - 48;
+                rqa = 1;
+            }
+            qi = qi + 1;
+        }
+        let savq: i64 = 0 - 1;
+        let fdq: i64 = 0 - 1;
+        if rq >= 0 && rq + 1 < p {
+            let pq: i64 = TOKS[rq + 1];
+            let flq: i64 = 577;
+            if rqa == 1 { flq = 1089; }
+            fdq = syscall(2, pq, flq, 420, 0, 0);
+            if fdq < 0 {
+                print("msh: cannot open ");
+                print(pq);
+                print_nl();
+                LAST = 1;
+                return 1;
+            }
+            savq = syscall(32, rqf, 0, 0, 0, 0, 0);
+            sh_dup2(fdq, rqf);
+            let kq: i64 = rq;
+            while kq + 2 < n {
+                store64(&TOKS + kq * 8, load64(&TOKS + (kq + 2) * 8));
+                kq = kq + 1;
+            }
+            store64(&TOKS + (n - 2) * 8, 0);
+            n = n - 2;
+            p = p - 2;
+        }
         store64(&TOKS + p * 8, 0);
         let b: i64 = &TOKS;
         let a2: i64 = &TOKS + (p + 1) * 8;
         LAST = sh_pipe_exec(b, a2);
+        if savq >= 0 {
+            sh_dup2(savq, rqf);
+            syscall(3, savq, 0, 0, 0, 0, 0);
+        }
+        if fdq >= 0 { syscall(3, fdq, 0, 0, 0, 0, 0); }
         print(SH_OUT);
         return LAST;
     }

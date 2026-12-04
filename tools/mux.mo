@@ -3161,8 +3161,26 @@ fn main() -> i64 {
     ignore_sigpipe();
     if argc() < 2 { return usage(); }
     if streq(argv(1), "new") == 1 {
-        if argc() < 3 { return usage(); }
-        return cmd_new(argv(2));
+        # `new -d -s t1` 以前直接把 argv(2) 当会话名 —— 于是 -d/-s 本身被建成会话，
+        # ls 里出现名为 "-s"/"-d" 的幽灵，真机会话名反而没建出来
+        let nm3: [64] byte = 0;
+        store8(&nm3, 0);
+        let det3: i64 = 0;
+        let i3: i64 = 2;
+        while i3 < argc() {
+            let a3: i64 = argv(i3);
+            if (streq(a3, "-s") == 1 || streq(a3, "-n") == 1 || streq(a3, "--name") == 1) && i3 + 1 < argc() {
+                i3 = i3 + 1;
+                strcpy(&nm3, argv(i3));
+            } else if streq(a3, "-d") == 1 {
+                det3 = 1;
+            } else if load8(&nm3) == 0 && load8(a3) != 45 {
+                strcpy(&nm3, a3);
+            }
+            i3 = i3 + 1;
+        }
+        if load8(&nm3) == 0 { strcpy(&nm3, "0"); }
+        return cmd_new(&nm3);
     }
     if streq(argv(1), "attach") == 1 {
         let ifs: i64 = 0;
@@ -3179,8 +3197,21 @@ fn main() -> i64 {
     }
     if streq(argv(1), "ls") == 1 { return cmd_ls(); }
     if streq(argv(1), "kill") == 1 {
-        if argc() < 3 { return usage(); }
-        return cmd_kill(argv(2));
+        let nm4: [64] byte = 0;
+        store8(&nm4, 0);
+        let i4: i64 = 2;
+        while i4 < argc() {
+            let a4: i64 = argv(i4);
+            if (streq(a4, "-t") == 1 || streq(a4, "-s") == 1) && i4 + 1 < argc() {
+                i4 = i4 + 1;
+                strcpy(&nm4, argv(i4));
+            } else if load8(&nm4) == 0 && load8(a4) != 45 {
+                strcpy(&nm4, a4);
+            }
+            i4 = i4 + 1;
+        }
+        if load8(&nm4) == 0 { return usage(); }
+        return cmd_kill(&nm4);
     }
     if streq(argv(1), "run") == 1 {
         let cm: i64 = 0;
@@ -3201,7 +3232,14 @@ fn main() -> i64 {
         return cmd_plug(argv(2), argv(3));
     }
     if streq(argv(1), "serve") == 1 {
+        # serve 是真前台 server（会一直占住终端）。以前 `mux serve -s` 会把 "-s"
+        # 当会话名直接起前台 server，terminal_exec 就卡到超时
         if argc() < 3 { return usage(); }
+        if load8(argv(2)) == 45 {
+            print("serve 不接受以 - 开头的参数：它启动的是前台常驻 server，不带选项。\n");
+            print("后台服务请用：mux new -d -s <名>\n");
+            return 1;
+        }
         return cmd_serve(argv(2));
     }
     if streq(argv(1), "start-server") == 1 {
