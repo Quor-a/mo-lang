@@ -5,7 +5,7 @@
 # 支持：外部命令、管道 a|b、重定向 > >>、内建 cd/pwd/echo/help/exit/env/which、
 #       test/[、printf、$? 上一条退出码、引号与转义、* 与 ? 通配符，
 #       以及 if/then/elif/else/fi、while/until/do/done、for/in/do/done。
-# 不支持：case、函数定义、$( )、$(( ))、{ } 块、子 shell。
+# 支持：case/esac。不支持：函数定义、$( )、$(( ))、{ } 块、子 shell。
 #
 # 它证明墨语言能写"系统软件"而不只是"应用程序"：
 # 全部能力来自 fork/execve/wait/pipe/dup2 五个系统调用，没有 libc。
@@ -877,6 +877,9 @@ var WB: [2048] byte = 0;
 var CND: [2048] byte = 0;
 # for 的每一层都要有自己的「变量名 / 列表文本 / 词数组」——
 # 都用全局单份的话，内层 for 会覆盖外层，`for a in x y; do for b in 1 2` 外层永远是第一轮的值。
+var PAT: [512] byte = 0;
+var CB: [1024] byte = 0;
+var CB2: [1024] byte = 0;
 var FVT: [4096] byte = 0;
 var FWT: [128] i64 = 0;
 var FVNT: [512] byte = 0;
@@ -962,8 +965,10 @@ fn sm_strip_hash(p: i64, l: i64) -> i64 {
 fn sm_emit(p: i64, a: i64, b: i64) -> i64 {
     let s2: i64 = a;
     let e2: i64 = b;
-    while s2 < e2 && (load8(p + s2) == 32 || load8(p + s2) == 9 || load8(p + s2) == 59) { s2 = s2 + 1; }
-    while e2 > s2 && (load8(p + e2 - 1) == 32 || load8(p + e2 - 1) == 9 || load8(p + e2 - 1) == 59) { e2 = e2 - 1; }
+    # 首部也只去空白：`;;` 整段会被 trim 吃成空段，case 就找不到分支边界了
+    while s2 < e2 && (load8(p + s2) == 32 || load8(p + s2) == 9) { s2 = s2 + 1; }
+    # 只去尾部空白，不去分号 —— `;;` 是 case 的分支结束符，被 trim 掉就认不出来了
+    while e2 > s2 && (load8(p + e2 - 1) == 32 || load8(p + e2 - 1) == 9) { e2 = e2 - 1; }
     if e2 > s2 && SMN < 1024 {
         store64(&SMLN + SMN * 8, p + s2);
         store64(&SMLL + SMN * 8, e2 - s2);
@@ -1017,6 +1022,8 @@ fn sm_findsemi(p: i64, from: i64, b: i64) -> i64 {
 # 一行内部再切：`if x; then y; fi` 这种单行写法拆成 4 段，
 # 让按行解析的块逻辑也能吃单行复合语句（脚本里非常常见）。
 fn sm_lsplit(p: i64, a: i64, b: i64) -> i64 {
+    # 返回本次追加出来的第一段下标，调用方可据此执行 [n0, SMN)
+    let n0: i64 = SMN;
     let seg: i64 = a;
     let i: i64 = a;
     let sq: i64 = 0;
@@ -1049,7 +1056,7 @@ fn sm_lsplit(p: i64, a: i64, b: i64) -> i64 {
         i = i + 1;
     }
     sm_emit(p, seg, b);
-    return 0;
+    return n0;
 }
 
 fn sm_split(src: i64, n: i64) -> i64 {
@@ -1066,7 +1073,21 @@ fn sm_split(src: i64, n: i64) -> i64 {
             while b > a && (load8(src + b - 1) == 32 || load8(src + b - 1) == 9 || load8(src + b - 1) == 13) { b = b - 1; }
             if b > a {
                 let l2: i64 = sm_strip_hash(src + a, b - a);
-                if l2 > 0 { sm_lsplit(src, a, a + l2); }
+                if l2 > 0 {
+                    # `case x in a) ... ;; esac` 单行写法：解析期就把 in 后的分支展开成段，
+                    # 追加到表尾会打乱顺序（esac 反而排在分支前面）
+                    if sm_first(src + a, l2, "case") == 1 {
+                        let ino: i64 = sm_word_at(src + a, l2, "in", 0);
+                        if ino >= 0 && ino + 2 < l2 {
+                            sm_emit(src, a, a + ino + 2);
+                            sm_lsplit(src, a + ino + 2, a + l2);
+                        } else {
+                            sm_lsplit(src, a, a + l2);
+                        }
+                    } else {
+                        sm_lsplit(src, a, a + l2);
+                    }
+                }
             }
             if i >= n { return SMN; }
             st = i + 1;
@@ -1207,6 +1228,115 @@ fn sm_while(i: i64, upto: i64, neg: i64) -> i64 {
     return LAST;
 }
 
+# case 的模式：a|b|*.txt 里任意一段命中即可（bash 也是按顺序第一个命中为准）
+fn sm_pat_match(pat: i64, val: i64) -> i64 {
+    let st: i64 = 0;
+    let i: i64 = 0;
+    let hit: i64 = 0;
+    let l: i64 = strlen(pat);
+    while i <= l {
+        if i == l || load8(pat + i) == 124 {
+            let j: i64 = 0;
+            while j < i - st {
+                store8(&CB2 + j, load8(pat + st + j));
+                j = j + 1;
+            }
+            store8(&CB2 + j, 0);
+            if strlen(&CB2) > 0 {
+                # 只有命中才跳出；`a|b` 是或者关系，第一段不中要继续看第二段
+                if fnmatch(&CB2, val) == 1 { hit = 1; i = l + 1; }
+            }
+            st = i + 1;
+        }
+        i = i + 1;
+    }
+    return hit;
+}
+
+fn sm_case(i: i64, upto: i64) -> i64 {
+    let p: i64 = SMLN[i];
+    let l: i64 = SMLL[i];
+    let of: i64 = sm_after(p, l, "case");
+    let ino: i64 = sm_word_at(p, l, "in", of);
+    # 单行 case（`case 9 in 9) echo X ;; esac`）先把它展开成段，再找 esac
+    if ino >= 0 && ino + 2 < l {
+        sm_lsplit(p, ino + 2, l);
+    }
+    let end: i64 = sm_match_end(i);
+    let ce: i64 = l;
+    if ino >= 0 { ce = ino; }
+    sm_copy(&CND, p, of, ce);
+    expand_into(&CND, &CB);
+    # `case "$x" in` 的引号要去掉，不然带引号的值永远匹配不上模式
+    let cl: i64 = strlen(&CB);
+    if cl >= 2 {
+        if load8(&CB) == 34 && load8(&CB + cl - 1) == 34 {
+            let qi: i64 = 0;
+            while qi < cl - 2 { store8(&CB + qi, load8(&CB + qi + 1)); qi = qi + 1; }
+            store8(&CB + qi, 0);
+            cl = qi;
+        }
+    }
+    # 单引号同理（检查两个字符，写成两层 if）
+    if cl >= 2 {
+        if load8(&CB) == 39 && load8(&CB + cl - 1) == 39 {
+            let qi2: i64 = 0;
+            while qi2 < cl - 2 { store8(&CB + qi2, load8(&CB + qi2 + 1)); qi2 = qi2 + 1; }
+            store8(&CB + qi2, 0);
+        }
+    }
+    let j: i64 = i + 1;
+    let done: i64 = 0;
+    while j < end && done == 0 {
+        let q: i64 = SMLN[j];
+        let ql: i64 = SMLL[j];
+        let rp: i64 = 0 - 1;
+        let k2: i64 = 0;
+        let sqq: i64 = 0;
+        let dqq: i64 = 0;
+        while k2 < ql {
+            let c2: i64 = load8(q + k2);
+            if c2 == 39 { if dqq == 0 { sqq = 1 - sqq; } }
+            else if c2 == 34 { if sqq == 0 { dqq = 1 - dqq; } }
+            else if c2 == 41 && sqq == 0 && dqq == 0 { rp = k2; k2 = ql; }
+            else { k2 = k2 + 1; }
+        }
+        if rp >= 0 {
+            sm_copy(&PAT, q, 0, rp);
+            let e0: i64 = j + 1;
+            let own: i64 = 0;
+            let d4: i64 = rp;
+            while d4 + 1 < ql {
+                if load8(q + d4) == 59 && load8(q + d4 + 1) == 59 { own = 1; d4 = ql; }
+                else { d4 = d4 + 1; }
+            }
+            if own == 0 {
+                let stop: i64 = 0;
+                while e0 < end && stop == 0 {
+                    if sm_at(SMLN[e0], SMLL[e0], 0, ";;") == 1 { stop = 1; }
+                    else { e0 = e0 + 1; }
+                }
+            }
+            if sm_pat_match(&PAT, &CB) == 1 {
+                # 同行体也要走段表：`)` 之后可能还挂着嵌套 case/if/for，
+                # 直接当一段文本跑会把 `1) case ... esac` 的首词当命令
+                let n0: i64 = sm_lsplit(q, rp + 1, ql);
+                if SMN > n0 { sm_exec(n0, SMN); }
+                # 跨行体：`x)` 与 `;;` 之间还有若干段
+                if own == 0 { sm_exec(j + 1, e0); }
+                done = 1;
+            } else {
+                # own=1 时 e0 已指向下一分支首行；跨行体时 e0 停在 `;;` 段，要再跳一行
+                if own == 1 { j = e0; } else { j = e0 + 1; }
+            }
+        } else {
+            j = j + 1;
+        }
+    }
+    SMNX = end;
+    return LAST;
+}
+
 fn sm_for(i: i64, upto: i64) -> i64 {
     let end: i64 = sm_match_end(i);
     let p: i64 = SMLN[i];
@@ -1266,12 +1396,7 @@ fn sm_exec(i0: i64, upto: i64) -> i64 {
             else if sm_first(p, l, "while") == 1 { sm_while(i, upto, 0); i = SMNX + 1; }
             else if sm_first(p, l, "until") == 1 { sm_while(i, upto, 1); i = SMNX + 1; }
             else if sm_first(p, l, "for") == 1 { sm_for(i, upto); i = SMNX + 1; }
-            else if sm_first(p, l, "case") == 1 {
-                print("msh: case 语句暂不支持\n");
-                SMNX = sm_match_end(i);
-                LAST = 2;
-                i = SMNX + 1;
-            }
+            else if sm_first(p, l, "case") == 1 { sm_case(i, upto); i = SMNX + 1; }
             else if sm_first(p, l, "then") == 1 { i = i + 1; }
             else if sm_first(p, l, "do") == 1 { i = i + 1; }
             else if sm_first(p, l, "else") == 1 { i = i + 1; }
