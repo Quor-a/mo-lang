@@ -40,6 +40,9 @@ var GSN: [8] i64 = 0;
 var CSB: [8192] byte = 0;
 var CSC: [4096] byte = 0;
 var RDB: [4096] byte = 0;
+# break/continue 计数器：每穿过一层循环减一
+var BRKL: i64 = 0;
+var CNTL: i64 = 0;
 var OUT: [262144] byte = 0;
 
 # 打印上一条命令的退出码
@@ -1369,6 +1372,31 @@ fn sm_split(src: i64, n: i64) -> i64 {
                         sm_emit(src, a, a + hb + 1);
                         sm_lsplit(src, a + hb + 1, a + l2);
                     }
+                    else if load8(src + a) == 40 {
+                        # 单行子 shell `( cmd )`：剥出首尾括号，中间照常切段
+                        let r: i64 = b - a - 1;
+                        while r > 0 && (load8(src + a + r) == 32 || load8(src + a + r) == 9) { r = r - 1; }
+                        if r > 0 && load8(src + a + r) == 41 {
+                            sm_emit(src, a, a + 1);
+                            sm_lsplit(src, a + 1, a + r);
+                            sm_emit(src, a + r, a + r + 1);
+                        } else {
+                            sm_lsplit(src, a, a + l2);
+                        }
+                    }
+                    else if load8(src + a) == 123 {
+                        # 单行块 `{ cmd; }`
+                        let r: i64 = b - a - 1;
+                        while r > 0 && (load8(src + a + r) == 32 || load8(src + a + r) == 9) { r = r - 1; }
+                        if r > 0 && load8(src + a + r) == 125 {
+                            sm_emit(src, a, a + 1);
+                            sm_lsplit(src, a + 1, a + r);
+                            sm_emit(src, a + r, a + r + 1);
+                        } else {
+                            sm_emit(src, a, a + 1);
+                            if a + 1 < b { sm_lsplit(src, a + 1, b); }
+                        }
+                    }
                     else if sm_first(src + a, l2, "case") == 1 {
                         let ino: i64 = sm_word_at(src + a, l2, "in", 0);
                         if ino >= 0 && ino + 2 < l2 {
@@ -1589,9 +1617,15 @@ fn sm_func_def(i: i64) -> i64 {
     while ni < l && name_char(load8(p + ni)) == 1 { ni = ni + 1; }
     let j: i64 = i + 1;
     let e: i64 = 0 - 1;
+    # 函数体里可能还有 `{ ... }` 块，它的 `}` 不是函数结束，要按深度配对
+    let bd: i64 = 0;
     while j < SMN && e < 0 {
-        if sm_first(SMLN[j], SMLL[j], "}") == 1 { e = j; }
-        else { j = j + 1; }
+        if sm_first(SMLN[j], SMLL[j], "{") == 1 { bd = bd + 1; }
+        else if sm_first(SMLN[j], SMLL[j], "}") == 1 {
+            if bd > 0 { bd = bd - 1; }
+            else { e = j; }
+        }
+        if e < 0 { j = j + 1; }
     }
     if e < 0 { return 0; }
     let fk: i64 = sm_find_name(p, ni);
@@ -1606,6 +1640,63 @@ fn sm_func_def(i: i64) -> i64 {
     store64(&FNE + fk * 8, e);
     SMNX = e + 1;
     return 1;
+}
+
+# `{ ... }` 命令组：段首 `{` 到配对的 `}`
+fn sm_block_end(i: i64) -> i64 {
+    let d: i64 = 0;
+    let j: i64 = i;
+    while j < SMN {
+        let p: i64 = SMLN[j];
+        let l: i64 = SMLL[j];
+        if sm_first(p, l, "{") == 1 { d = d + 1; }
+        else if sm_first(p, l, "}") == 1 {
+            d = d - 1;
+            if d <= 0 { return j; }
+        }
+        j = j + 1;
+    }
+    return SMN - 1;
+}
+
+# `( ... )` 子 shell：段首 `(` 到配对的 `)`
+fn sm_paren_end(i: i64) -> i64 {
+    let d: i64 = 0;
+    let j: i64 = i;
+    while j < SMN {
+        let p: i64 = SMLN[j];
+        let l: i64 = SMLL[j];
+        if sm_first(p, l, "(") == 1 { d = d + 1; }
+        else if sm_first(p, l, ")") == 1 {
+            d = d - 1;
+            if d <= 0 { return j; }
+        }
+        j = j + 1;
+    }
+    return SMN - 1;
+}
+
+# 块在当前 shell 里执行（变量能回流，和 bash 的 { } 一致）
+fn sm_block(i: i64, upto: i64) -> i64 {
+    let end: i64 = sm_block_end(i);
+    sm_exec(i + 1, end);
+    SMNX = end;
+    return LAST;
+}
+
+# 子 shell：fork 出去，父进程拿退出码，变量不回流
+fn sm_shell(i: i64, upto: i64) -> i64 {
+    let end: i64 = sm_paren_end(i);
+    if SH_OUTN > 0 { syscall(1, 1, SH_OUT, SH_OUTN, 0, 0, 0); SH_OUTN = 0; }
+    let pid: i64 = sh_fork();
+    if pid == 0 {
+        sm_exec(i + 1, end);
+        if SH_OUTN > 0 { syscall(1, 1, SH_OUT, SH_OUTN, 0, 0, 0); }
+        sh_exit(LAST);
+    }
+    if pid > 0 { LAST = sh_wait(pid); }
+    SMNX = end;
+    return LAST;
 }
 
 fn sm_run_line(i: i64) -> i64 {
@@ -1666,10 +1757,12 @@ fn sm_while(i: i64, upto: i64, neg: i64) -> i64 {
     let dof: i64 = sm_word_at(p, l, "do", of);
     let ce: i64 = l;
     if dof >= 0 { ce = dof; }
-    sm_copy(&CND, p, of, ce);
     let run: i64 = 1;
     let cnt: i64 = 0;
     while run == 1 {
+        # 条件必须每轮重拷：循环体里的 if/case 都会把 CND 当条件缓冲用，
+        # 只拷一次的话第二轮拿到的就是上一次 if 的条件
+        sm_copy(&CND, p, of, ce);
         sm_run_text(&CND);
         let ok: i64 = 0;
         if LAST == 0 { ok = 1; }
@@ -1677,6 +1770,8 @@ fn sm_while(i: i64, upto: i64, neg: i64) -> i64 {
         if ok == 0 { run = 0; }
         if run == 1 {
             sm_exec(i + 1, end);
+            if BRKL > 0 { BRKL = BRKL - 1; run = 0; }
+            if CNTL > 0 { CNTL = CNTL - 1; }
             cnt = cnt + 1;
             if cnt > 20000 {
                 print("msh: 循环次数过多，已中断\n");
@@ -1845,6 +1940,9 @@ fn sm_for(i: i64, upto: i64) -> i64 {
         strcat(&PB, load64(no + k * 8));
         sh_setenv(&PB);
         sm_exec(i + 1, end);
+        # 本层只消耗一次 break/continue，剩下的层数留给外层循环
+        if BRKL > 0 { BRKL = BRKL - 1; k = nv; }
+        if CNTL > 0 { CNTL = CNTL - 1; }
         k = k + 1;
     }
     FVD = dep;
@@ -1857,6 +1955,10 @@ fn sm_exec(i0: i64, upto: i64) -> i64 {
     let run: i64 = 1;
     while i < upto && run == 1 {
         if RETFLAG == 1 { run = 0; }
+        # break/continue 要冒泡出当前块：内层 sm_exec（if 体）停了还不够，
+        # 外层这一层也得停，否则 if 后面的语句会照旧执行
+        if BRKL > 0 { run = 0; }
+        if CNTL > 0 { run = 0; }
         if run == 1 && sm_close(i) == 1 {
             SMNX = i;
             run = 0;
@@ -1865,6 +1967,24 @@ fn sm_exec(i0: i64, upto: i64) -> i64 {
             let p: i64 = SMLN[i];
             let l: i64 = SMLL[i];
             if sm_func_def(i) == 1 { i = SMNX; }
+            else if sm_first(p, l, "{") == 1 { sm_block(i, upto); i = SMNX + 1; }
+            else if sm_first(p, l, "(") == 1 { sm_shell(i, upto); i = SMNX + 1; }
+            else if sm_first(p, l, "break") == 1 {
+                let of2: i64 = sm_after(p, l, "break");
+                let bn: i64 = 1;
+                if of2 < l { bn = atoi(p + of2); if bn < 1 { bn = 1; } }
+                BRKL = bn;
+                SMNX = i;
+                run = 0;
+            }
+            else if sm_first(p, l, "continue") == 1 {
+                let of3: i64 = sm_after(p, l, "continue");
+                let cn2: i64 = 1;
+                if of3 < l { cn2 = atoi(p + of3); if cn2 < 1 { cn2 = 1; } }
+                CNTL = cn2;
+                SMNX = i;
+                run = 0;
+            }
             else if sm_first(p, l, "return") == 1 {
                 let of: i64 = sm_after(p, l, "return");
                 let v: i64 = 0;
