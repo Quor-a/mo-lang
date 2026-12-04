@@ -3255,8 +3255,650 @@ fn cmd_run(ac: i64) -> i64 {
     return k_exec("/usr/bin/mmk", ac, 2);
 }
 
+# ---------------------------------------------------------------- applet
+# 26 个 shim 原来是 bash 脚本（case/for/$(...)/${1:-} 全靠 bash 解释）。
+# 现在全部是指向本二进制的符号链接，按 argv[0] 的 basename 分派 —— busybox 的形态。
+# 发行版的命令面因此不再有 bash 中间层：逻辑、转发、错误输出都是墨语言。
+
+var APNM: [128] byte = 0;
+var APR: [16] i64 = 0;
+var APB1: [1024] byte = 0;
+var APB2: [1024] byte = 0;
+var APB3: [1024] byte = 0;
+var APCTX: [512] byte = 0;
+var APV: [8] i64 = 0;
+var APZ: i64 = 0;
+var APA: i64 = 0;
+var APD: i64 = 0;
+var APL: i64 = 0;
+var APSC: i64 = 0;
+var APOUT: [65536] byte = 0;   # sh_capture() 的输出缓冲（SH_OUT 默认是 0，不接上会写空指针）
+
+fn ap_base(p: i64, dst: i64) -> i64 {
+    let n: i64 = strlen(p);
+    let i: i64 = 0;
+    let s: i64 = 0;
+    while i < n {
+        if load8(p + i) == 47 { s = i + 1; }
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while load8(p + s + j) != 0 {
+        store8(dst + j, load8(p + s + j));
+        j = j + 1;
+    }
+    store8(dst + j, 0);
+    return j;
+}
+
+fn ap_is(nm: i64) -> i64 {
+    if strcmp(nm, "ls") == 0 { return 1; }
+    if strcmp(nm, "id") == 0 { return 1; }
+    if strcmp(nm, "uptime") == 0 { return 1; }
+    if strcmp(nm, "locale") == 0 { return 1; }
+    if strcmp(nm, "rish") == 0 { return 1; }
+    if strcmp(nm, "systemctl") == 0 { return 1; }
+    if strcmp(nm, "apt") == 0 { return 1; }
+    if strcmp(nm, "apt-get") == 0 { return 1; }
+    if strcmp(nm, "dpkg") == 0 { return 1; }
+    if strcmp(nm, "dpkg-query") == 0 { return 1; }
+    if strcmp(nm, "apk") == 0 { return 1; }
+    if strcmp(nm, "tmux") == 0 { return 1; }
+    if strcmp(nm, "mouser") == 0 { return 1; }
+    if strcmp(nm, "mux") == 0 { return 1; }
+    if strcmp(nm, "msh-mo") == 0 { return 1; }
+    if strcmp(nm, "sysinfo") == 0 { return 1; }
+    if strcmp(nm, "chcon") == 0 { return 1; }
+    if strcmp(nm, "restorecon") == 0 { return 1; }
+    if strcmp(nm, "matchpathcon") == 0 { return 1; }
+    if strcmp(nm, "runcon") == 0 { return 1; }
+    if strcmp(nm, "getenforce") == 0 { return 1; }
+    if strcmp(nm, "setenforce") == 0 { return 1; }
+    if strcmp(nm, "sestatus") == 0 { return 1; }
+    if strcmp(nm, "selinuxenabled") == 0 { return 1; }
+    return 0;
+}
+
+# 转发：argv[0]=path，a1/a2 是前置参数（0 表示没有），argv[from..ac) 追加。
+fn ap_exec(path: i64, a1: i64, a2: i64, ac: i64, from: i64) -> i64 {
+    store64(&APR, path);
+    let k: i64 = 1;
+    if a1 != 0 { store64(&APR + 8, a1); k = 2; }
+    if a2 != 0 { store64(&APR + 16, a2); k = 3; }
+    let i: i64 = 0;
+    while from + i < ac && k + i < 13 {
+        store64(&APR + (k + i) * 8, argv(from + i));
+        i = i + 1;
+    }
+    store64(&APR + (k + i) * 8, 0);
+    let e: i64 = env_inherit();
+    syscall(59, path, &APR, e, 0, 0, 0);
+    eprint("exec 失败（缺失或不可执行）：");
+    eprint(path);
+    eprint_nl();
+    return 127;
+}
+
+# 同一路径 exec 自己，用来把 applet 名翻译成标准子命令（chcon → selinux chcon）
+fn ap_self(a1: i64, a2: i64, ac: i64) -> i64 {
+    let p: i64 = argv(0);
+    return ap_exec(p, a1, a2, ac, 1);
+}
+
+# fork 版本（需要循环跑多个目标、收集退出码时用）
+fn ap_run(path: i64, a1: i64, a2: i64, ac: i64, from: i64) -> i64 {
+    let pid: i64 = sh_fork();
+    if pid == 0 { sh_exit(ap_exec(path, a1, a2, ac, from)); }
+    return sh_wait(pid);
+}
+
+fn ap_run4(path: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    let pid: i64 = sh_fork();
+    if pid == 0 {
+        store64(&APV, path);
+        store64(&APV + 8, a1);
+        store64(&APV + 16, a2);
+        store64(&APV + 24, a3);
+        store64(&APV + 32, 0);
+        let e: i64 = env_inherit();
+        syscall(59, path, &APV, e, 0, 0, 0);
+        sh_exit(127);
+    }
+    return sh_wait(pid);
+}
+
+fn ap_env(nm: i64, dst: i64, dflt: i64) -> i64 {
+    let kl: i64 = strlen(nm);
+    let i: i64 = 0;
+    while load64(&ENVARR + i * 8) != 0 {
+        let s: i64 = load64(&ENVARR + i * 8);
+        let k: i64 = 0;
+        let m: i64 = 1;
+        while k < kl {
+            if load8(s + k) != load8(nm + k) { m = 0; k = kl; }
+            else { k = k + 1; }
+        }
+        if m == 1 && load8(s + kl) == 61 {
+            let j: i64 = 0;
+            while load8(s + kl + 1 + j) != 0 {
+                store8(dst + j, load8(s + kl + 1 + j));
+                j = j + 1;
+            }
+            store8(dst + j, 0);
+            return j;
+        }
+        i = i + 1;
+    }
+    if dflt != 0 {
+        let d: i64 = strlen(dflt);
+        memcpy(dst, dflt, d + 1);
+        return d;
+    }
+    store8(dst, 0);
+    return 0;
+}
+
+# 对齐打印：上下文占 32 列，再一个空格（对齐 `ls -Z` / `printf '%-32s %s'` 口径）
+fn ap_emit(ctx: i64, text: i64) -> i64 {
+    print(ctx);
+    let i: i64 = strlen(ctx);
+    while i < 32 { print(" "); i = i + 1; }
+    print(" ");
+    print(text);
+    print_nl();
+    return 0;
+}
+
+fn ap_ctx(p: i64, dst: i64) -> i64 {
+    if APSC == 0 { sl_init(); APSC = 1; }
+    sl_canon(p, &SL_A);
+    sl_ctx_get(&SL_A, dst);
+    return 0;
+}
+
+# 把一段多行文本按行加前缀（ls -l 的输出）
+fn ap_lines(buf: i64, ctx: i64) -> i64 {
+    let i: i64 = 0;
+    let st: i64 = 0;
+    while 1 {
+        let c: i64 = load8(buf + i);
+        if c == 10 || c == 0 {
+            store8(buf + i, 0);
+            if i > st { ap_emit(ctx, buf + st); }
+            if c == 0 { return 0; }
+            st = i + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn ap_ls_one(p: i64) -> i64 {
+    if is_dir(p) == 1 && APD == 0 {
+        if APL == 1 {
+            store64(&APV, "/bin/ls");
+            let k: i64 = 1;
+            if APA == 1 {
+                store64(&APV + 8, "-la");
+            } else {
+                store64(&APV + 8, "-l");
+            }
+            store64(&APV + 16, p);
+            store64(&APV + 24, 0);
+            sh_capture(&APV);
+            ap_ctx(p, &APCTX);
+            ap_lines(SH_OUT, &APCTX);
+        } else {
+            if APSC == 0 { sl_init(); APSC = 1; }
+            let v: i64 = dir_list(p);
+            if v < 0 { return 0; }
+            let n: i64 = vec_len(v);
+            let j: i64 = 0;
+            while j < n {
+                let nm: i64 = vec_get(v, j);
+                if APA == 1 || load8(nm) != 46 {
+                    let o: i64 = sl_pj(&APB2, p, "/");
+                    sl_pj(&APB2 + o, nm, "");
+                    ap_ctx(&APB2, &APCTX);
+                    ap_emit(&APCTX, nm);
+                }
+                j = j + 1;
+            }
+        }
+    } else {
+        ap_ctx(p, &APCTX);
+        ap_emit(&APCTX, p);
+    }
+    return 0;
+}
+
+fn ap_ls(ac: i64) -> i64 {
+    APZ = 0;
+    APA = 0;
+    APD = 0;
+    APL = 0;
+    let i: i64 = 1;
+    while i < ac {
+        let a: i64 = argv(i);
+        if strcmp(a, "--context") == 0 { APZ = 1; }
+        else if load8(a) == 45 && load8(a + 1) != 45 {
+            let k: i64 = 1;
+            while load8(a + k) != 0 {
+                let c: i64 = load8(a + k);
+                if c == 90 { APZ = 1; }
+                if c == 97 { APA = 1; }
+                if c == 100 { APD = 1; }
+                if c == 108 { APL = 1; }
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if APZ == 0 { return ap_exec("/bin/ls", 0, 0, ac, 1); }
+    let np: i64 = 0;
+    i = 1;
+    while i < ac {
+        if load8(argv(i)) != 45 { np = np + 1; }
+        i = i + 1;
+    }
+    if np == 0 { ap_ls_one("."); return 0; }
+    i = 1;
+    while i < ac {
+        if load8(argv(i)) != 45 { ap_ls_one(argv(i)); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ap_id(ac: i64) -> i64 {
+    let z: i64 = 0;
+    let i: i64 = 1;
+    while i < ac {
+        let a: i64 = argv(i);
+        if strcmp(a, "-Z") == 0 { z = 1; }
+        if strcmp(a, "--context") == 0 { z = 1; }
+        i = i + 1;
+    }
+    if z == 0 { return ap_exec("/usr/bin/id", 0, 0, ac, 1); }
+    ap_env("MOTOKO_DOMAIN", &APB1, "motoko");
+    print("u:r:");
+    print(&APB1);
+    print(":s0");
+    print_nl();
+    return 0;
+}
+
+fn ap_p2(v: i64) -> i64 {
+    if v < 10 { print("0"); }
+    print_i64(v);
+    return 0;
+}
+
+fn ap_uptime(ac: i64) -> i64 {
+    if sh_is_exec("/usr/bin/uptime") == 1 {
+        store64(&APV, "/usr/bin/uptime");
+        let k: i64 = 1;
+        let i: i64 = 1;
+        while i < ac && k < 6 {
+            store64(&APV + k * 8, argv(i));
+            k = k + 1;
+            i = i + 1;
+        }
+        store64(&APV + k * 8, 0);
+        let rc: i64 = sh_capture(&APV);
+        if rc >= 0 && strlen(SH_OUT) > 0 {
+            if strstr(SH_OUT, "Cannot get") < 0 && strstr(SH_OUT, "Permission denied") < 0 {
+                print(SH_OUT);
+                return 0;
+            }
+        }
+    }
+    let n: i64 = read_file("/proc/uptime", &APB1, 512);
+    if n <= 0 {
+        eprint("uptime: cannot read /proc/uptime");
+        eprint_nl();
+        return 1;
+    }
+    let v: i64 = 0;
+    let i: i64 = 0;
+    let dg: i64 = 1;
+    while i < n {
+        let c: i64 = load8(&APB1 + i);
+        if c < 48 || c > 57 { dg = 0; }
+        if dg == 1 { v = v * 10 + (c - 48); }
+        i = i + 1;
+    }
+    let d: i64 = v / 86400;
+    let h: i64 = (v - d * 86400) / 3600;
+    let m: i64 = (v - d * 86400 - h * 3600) / 60;
+    # 本地时间：syscall(201) 给 UTC 秒；TZ 是 PRC / Asia/Shanghai 时按 +8 显示
+    let t: i64 = syscall(201, 0, 0, 0, 0, 0, 0);
+    let off: i64 = 28800;
+    ap_env("TZ", &APB3, "PRC");
+    if strstr(&APB3, "Shanghai") < 0 && strcmp(&APB3, "PRC") != 0 && strcmp(&APB3, "Asia/Chongqing") != 0 {
+        off = 0;
+    }
+    let loc: i64 = t + off;
+    let sod: i64 = loc - (loc / 86400) * 86400;
+    print(" ");
+    ap_p2(sod / 3600);
+    print(":");
+    ap_p2((sod - (sod / 3600) * 3600) / 60);
+    print(":");
+    ap_p2(sod - (sod / 60) * 60);
+    print(" up ");
+    if d > 0 {
+        print_i64(d);
+        if d == 1 { print(" day, "); } else { print(" days, "); }
+    }
+    print_i64(h);
+    print(":");
+    ap_p2(m);
+    print_nl();
+    return 0;
+}
+
+fn ap_lckey(nm: i64) -> i64 {
+    ap_env(nm, &APB1, 0);
+    if strlen(&APB1) == 0 {
+        ap_env("LC_ALL", &APB2, 0);
+        if strlen(&APB2) == 0 { ap_env("LANG", &APB2, "C.UTF-8"); }
+        memcpy(&APB1, &APB2, strlen(&APB2) + 1);
+    }
+    print(nm);
+    print("=\"");
+    print(&APB1);
+    print("\"");
+    print_nl();
+    return 0;
+}
+
+fn ap_locale(ac: i64) -> i64 {
+    if strcmp(argv(0), "/usr/bin/locale") != 0 && sh_is_exec("/usr/bin/locale") == 1 {
+        return ap_exec("/usr/bin/locale", 0, 0, ac, 1);
+    }
+    if ac < 2 {
+        ap_env("LANG", &APB1, "C.UTF-8");
+        print("LANG=");
+        print(&APB1);
+        print_nl();
+        ap_lckey("LC_CTYPE");
+        ap_lckey("LC_NUMERIC");
+        ap_lckey("LC_TIME");
+        ap_lckey("LC_COLLATE");
+        ap_lckey("LC_MONETARY");
+        ap_lckey("LC_MESSAGES");
+        ap_lckey("LC_PAPER");
+        ap_lckey("LC_NAME");
+        ap_lckey("LC_ADDRESS");
+        ap_lckey("LC_TELEPHONE");
+        ap_lckey("LC_MEASUREMENT");
+        ap_lckey("LC_IDENTIFICATION");
+        ap_env("LC_ALL", &APB2, "");
+        print("LC_ALL=");
+        print(&APB2);
+        print_nl();
+        return 0;
+    }
+    if strcmp(argv(1), "-a") == 0 || strcmp(argv(1), "--all-locales") == 0 {
+        print("C\nC.utf8\nPOSIX\n");
+        return 0;
+    }
+    if strcmp(argv(1), "-m") == 0 || strcmp(argv(1), "--charmaps") == 0 {
+        print("UTF-8\n");
+        return 0;
+    }
+    eprint("locale: unsupported option '");
+    eprint(argv(1));
+    eprint("' in Motoko's fallback helper");
+    eprint_nl();
+    return 1;
+}
+
+fn ap_rish(ac: i64) -> i64 {
+    ap_env("RISH_DEX", &APB1, "/opt/motoko/rish/rish_shizuku.dex");
+    if is_file(&APB1) != 1 {
+        eprint("rish: missing ");
+        eprint(&APB1);
+        eprint_nl();
+        return 127;
+    }
+    # Android 14+ 拒绝可写 dex；app uid 自己去掉写位
+    chmod(&APB1, 256);
+    sl_pj(&APB2, "-Djava.class.path=", &APB1);
+    store64(&APV, "/system/bin/app_process");
+    store64(&APV + 8, &APB2);
+    store64(&APV + 16, "/system/bin");
+    store64(&APV + 24, "--nice-name=rish");
+    store64(&APV + 32, "rikka.shizuku.shell.ShizukuShellLoader");
+    let k: i64 = 5;
+    let i: i64 = 1;
+    while i < ac && k < 7 {
+        store64(&APV + k * 8, argv(i));
+        k = k + 1;
+        i = i + 1;
+    }
+    store64(&APV + k * 8, 0);
+    let e: i64 = env_inherit();
+    syscall(59, "/system/bin/app_process", &APV, e, 0, 0, 0);
+    eprint("rish: cannot exec /system/bin/app_process");
+    eprint_nl();
+    return 127;
+}
+
+fn ap_systemctl() -> i64 {
+    eprint("systemctl: Motoko has no systemd (proot user-space); use 'motoko doctor' for service/health checks");
+    eprint_nl();
+    return 1;
+}
+
+fn ap_apt_bad() -> i64 {
+    eprint("apt 是 Ubuntu/Debian 兼容命令，不是 Motoko 的系统包管理器。");
+    eprint_nl();
+    eprint("请用：motoko pkg install <包>；安装 deb：motoko compat deb install <file.deb>");
+    eprint_nl();
+    return 2;
+}
+
+fn ap_apt(ac: i64) -> i64 {
+    if ac < 2 { return ap_apt_bad(); }
+    let s: i64 = argv(1);
+    if strcmp(s, "install") == 0 {
+        let found: i64 = 0;
+        let i: i64 = 2;
+        while i < ac {
+            let f: i64 = argv(i);
+            if str_ends_with(f, ".deb") == 1 {
+                found = 1;
+                let rc: i64 = ap_run4("/usr/lib/motoko/bin/motoko-compat", "deb", "install", f);
+                if rc != 0 { return rc; }
+            }
+            i = i + 1;
+        }
+        if found == 1 { return 0; }
+        eprint("apt 不联网安装；请下载 .deb 后执行 apt install <file.deb>。");
+        eprint_nl();
+        eprint("Motoko 原生包请用：motoko pkg install <包>。");
+        eprint_nl();
+        return 2;
+    }
+    if strcmp(s, "list") == 0 { return ap_exec("/usr/lib/motoko/bin/motoko-compat", "deb", "list", ac, ac); }
+    if strcmp(s, "show") == 0 || strcmp(s, "info") == 0 {
+        let i2: i64 = 2;
+        while i2 < ac {
+            let rc2: i64 = ap_run4("/usr/lib/motoko/bin/motoko-compat", "deb", "info", argv(i2));
+            if rc2 != 0 { return rc2; }
+            i2 = i2 + 1;
+        }
+        return 0;
+    }
+    if strcmp(s, "remove") == 0 || strcmp(s, "purge") == 0 || strcmp(s, "autoremove") == 0 {
+        let i3: i64 = 2;
+        while i3 < ac {
+            let rc3: i64 = ap_run4("/usr/lib/motoko/bin/motoko-compat", "deb", "remove", argv(i3));
+            if rc3 != 0 { return rc3; }
+            i3 = i3 + 1;
+        }
+        return 0;
+    }
+    if strcmp(s, "update") == 0 { return ap_exec("/usr/bin/motoko", "pkg", "update", ac, ac); }
+    if strcmp(s, "search") == 0 { return ap_exec("/usr/bin/motoko", "pkg", "search", ac, 2); }
+    return ap_apt_bad();
+}
+
+fn ap_dpkg_via(ac: i64, sub: i64) -> i64 {
+    let i: i64 = 2;
+    while i < ac {
+        let rc: i64 = ap_run4("/usr/lib/motoko/bin/motoko-compat", "deb", sub, argv(i));
+        if rc != 0 { return rc; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ap_dpkg(nm: i64, ac: i64) -> i64 {
+    if ac < 2 {
+        eprint(nm);
+        eprint(" 是 Debian 兼容命令；系统包管理器是 motoko pkg。");
+        eprint_nl();
+        eprint("用法：dpkg -i <file.deb> | -l | -s <包> | -r <包> | -L <包>");
+        eprint_nl();
+        return 2;
+    }
+    let s: i64 = argv(1);
+    if strcmp(s, "-i") == 0 || strcmp(s, "--install") == 0 {
+        return ap_dpkg_via(ac, "install");
+    }
+    if strcmp(s, "-l") == 0 || strcmp(s, "--list") == 0 {
+        return ap_exec("/usr/lib/motoko/bin/motoko-compat", "deb", "list", ac, ac);
+    }
+    if strcmp(s, "-s") == 0 || strcmp(s, "--status") == 0 || strcmp(s, "-L") == 0 || strcmp(s, "--listfiles") == 0 {
+        return ap_dpkg_via(ac, "info");
+    }
+    if strcmp(s, "-r") == 0 || strcmp(s, "--remove") == 0 || strcmp(s, "-P") == 0 || strcmp(s, "--purge") == 0 {
+        return ap_dpkg_via(ac, "remove");
+    }
+    eprint(nm);
+    eprint(" 是 Debian 兼容命令；系统包管理器是 motoko pkg。");
+    eprint_nl();
+    return 2;
+}
+
+var APT_ABI: [64] byte = 0;
+var APT_TR: [64] byte = 0;
+var APT_GL: [256] byte = 0;
+var APT_DB: [256] byte = 0;
+var APT_BIN: [512] byte = 0;
+var APT_LIB: [1024] byte = 0;
+
+fn ap_tmux_c(ac: i64, from: i64) -> i64 {
+    uname_machine(&APB3);
+    let isa: i64 = 0;
+    let loader: i64 = 0;
+    if strcmp(&APB3, "aarch64") == 0 || strcmp(&APB3, "arm64") == 0 {
+        sl_pj(&APT_ABI, "arm64", "");
+        sl_pj(&APT_TR, "aarch64-linux-gnu", "");
+        sl_pj(&APT_GL, "/opt/compat/glibc/aarch64/usr/lib/aarch64-linux-gnu", "");
+        sl_pj(&APT_DB, "/opt/compat/deb/root/usr/lib/aarch64-linux-gnu", "");
+        loader = "/opt/compat/glibc/aarch64/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1";
+        isa = 1;
+    }
+    if isa == 0 && (strcmp(&APB3, "x86_64") == 0 || strcmp(&APB3, "amd64") == 0) {
+        sl_pj(&APT_ABI, "x86_64", "");
+        sl_pj(&APT_TR, "x86_64-linux-gnu", "");
+        sl_pj(&APT_GL, "/opt/compat/glibc/x86_64/usr/lib/x86_64-linux-gnu", "");
+        sl_pj(&APT_DB, "/opt/compat/deb/root/usr/lib/x86_64-linux-gnu", "");
+        loader = "/opt/compat/glibc/x86_64/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2";
+        isa = 1;
+    }
+    if isa == 0 {
+        eprint("tmux: unsupported machine ");
+        eprint(&APB3);
+        eprint_nl();
+        return 1;
+    }
+    let o: i64 = sl_pj(&APT_BIN, "/opt/motoko/tmux/", &APT_ABI);
+    sl_pj(&APT_BIN + o, "/usr/bin/tmux", "");
+    if is_file(&APT_BIN) == 1 {
+        let o2: i64 = sl_pj(&APT_LIB, "/opt/motoko/tmux/", &APT_ABI);
+        sl_pj(&APT_LIB + o2, "/usr/lib/", &APT_TR);
+        let o3: i64 = strlen(&APT_LIB);
+        store8(&APT_LIB + o3, 58);
+        let o4: i64 = sl_pj(&APT_LIB + o3 + 1, &APT_DB, "");
+        let o5: i64 = o3 + 1 + o4;
+        store8(&APT_LIB + o5, 58);
+        sl_pj(&APT_LIB + o5 + 1, &APT_GL, "");
+    } else {
+        if sh_is_exec("/opt/compat/deb/root/usr/bin/tmux") == 1 {
+            sl_pj(&APT_BIN, "/opt/compat/deb/root/usr/bin/tmux", "");
+            let o6: i64 = sl_pj(&APT_LIB, &APT_DB, "");
+            store8(&APT_LIB + o6, 58);
+            sl_pj(&APT_LIB + o6 + 1, &APT_GL, "");
+        } else {
+            eprint("tmux: bundle missing and no compat package installed.");
+            eprint_nl();
+            eprint("      reinstall the APK or run: motoko compat deb install <tmux.deb>");
+            eprint_nl();
+            return 127;
+        }
+    }
+    if is_file(loader) != 1 {
+        eprint("tmux: compat glibc loader missing: ");
+        eprint(loader);
+        eprint_nl();
+        return 1;
+    }
+    env_inherit();
+    env_add("LD_LIBRARY_PATH=", &APT_LIB);
+    return ap_exec(loader, &APT_BIN, 0, ac, from);
+}
+
+fn ap_tmux(ac: i64) -> i64 {
+    ap_env("MOTOKO_TMUX_C", &APB1, "0");
+    if strcmp(&APB1, "1") != 0 {
+        if ac >= 2 {
+            if strcmp(argv(1), "--c") == 0 || strcmp(argv(1), "--classic") == 0 {
+                return ap_tmux_c(ac, 2);
+            }
+        }
+        if sh_is_exec("/usr/lib/motoko/bin/mux") == 1 {
+            return ap_exec("/usr/lib/motoko/bin/mux", 0, 0, ac, 1);
+        }
+    }
+    return ap_tmux_c(ac, 1);
+}
+
+fn ap_dispatch(nm: i64, ac: i64) -> i64 {
+    if SH_OUT == 0 { SH_OUT = &APOUT; }
+    if strcmp(nm, "ls") == 0 { return ap_ls(ac); }
+    if strcmp(nm, "id") == 0 { return ap_id(ac); }
+    if strcmp(nm, "uptime") == 0 { return ap_uptime(ac); }
+    if strcmp(nm, "locale") == 0 { return ap_locale(ac); }
+    if strcmp(nm, "rish") == 0 { return ap_rish(ac); }
+    if strcmp(nm, "systemctl") == 0 { return ap_systemctl(); }
+    if strcmp(nm, "apt") == 0 || strcmp(nm, "apt-get") == 0 { return ap_apt(ac); }
+    if strcmp(nm, "dpkg") == 0 || strcmp(nm, "dpkg-query") == 0 { return ap_dpkg(nm, ac); }
+    if strcmp(nm, "apk") == 0 { return ap_exec("/usr/lib/motoko/bin/motoko-compat", "apk", 0, ac, 1); }
+    if strcmp(nm, "tmux") == 0 { return ap_tmux(ac); }
+    if strcmp(nm, "mouser") == 0 { return ap_exec("/usr/lib/motoko/bin/mouser", 0, 0, ac, 1); }
+    if strcmp(nm, "mux") == 0 { return ap_exec("/usr/lib/motoko/bin/mux", 0, 0, ac, 1); }
+    if strcmp(nm, "msh-mo") == 0 { return ap_exec("/usr/bin/msh", 0, 0, ac, 1); }
+    if strcmp(nm, "sysinfo") == 0 { return cmd_info(); }
+    if strcmp(nm, "chcon") == 0 { return ap_self("selinux", "chcon", ac); }
+    if strcmp(nm, "restorecon") == 0 { return ap_self("selinux", "restorecon", ac); }
+    if strcmp(nm, "matchpathcon") == 0 { return ap_self("selinux", "matchpathcon", ac); }
+    if strcmp(nm, "runcon") == 0 { return ap_self("selinux", "runcon", ac); }
+    if strcmp(nm, "getenforce") == 0 { return ap_self("selinux", "getenforce", ac); }
+    if strcmp(nm, "setenforce") == 0 { return ap_self("selinux", "setenforce", ac); }
+    if strcmp(nm, "sestatus") == 0 { return ap_self("selinux", "sestatus", ac); }
+    if strcmp(nm, "selinuxenabled") == 0 { return ap_self("selinux", "selinuxenabled", ac); }
+    return 127;
+}
+
 fn main() -> i64 {
     if heap_ready() == 0 { heap_init(); }
+    # busybox 式分派：命令名是符号链接，按 argv[0] 决定行为
+    ap_base(argv(0), &APNM);
+    if ap_is(&APNM) == 1 { return ap_dispatch(&APNM, argc()); }
     if argc() < 2 { return cmd_help(1); }
     if strcmp(argv(1), "info") == 0 { return cmd_info(); }
     if strcmp(argv(1), "version") == 0 { return cmd_version(); }
