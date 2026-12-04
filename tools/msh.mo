@@ -17,6 +17,25 @@ import "dir.mo";
 var LAST: i64 = 0;
 var LINE: [1024] byte = 0;
 var TOKS: [64] i64 = 0;
+# 函数表：名字指针指向源缓冲（段文本稳定）
+var FNN: i64 = 0;
+var FNP: [64] i64 = 0;
+var FNL: [64] i64 = 0;
+var FNS: [64] i64 = 0;
+var FNE: [64] i64 = 0;
+var ARGC: i64 = 0;
+var ARGV: [16] i64 = 0;
+var RETFLAG: i64 = 0;
+var RETV: i64 = 0;
+var FCD: i64 = 0;
+var FSV: [80] i64 = 0;
+var FB: [512] byte = 0;
+# 函数调用时外层正在执行的那一行就躺在 WB 里，函数体又会复用 WB —
+# 不备份的话外层 `f; g` 的第二段指针就会指到函数体残留文本
+var WSV: [16384] byte = 0;
+var GSP: [128] i64 = 0;
+var GSK: [128] i64 = 0;
+var GSN: [8] i64 = 0;
 var OUT: [262144] byte = 0;
 
 # 打印上一条命令的退出码
@@ -518,6 +537,21 @@ fn env_get(name: i64, dst: i64) -> i64 {
 }
 
 # 把 $VAR / $? 展开进 dst（可处理值中间出现的变量），返回写入长度
+fn put_args(dst: i64) -> i64 {
+    let o: i64 = 0;
+    let k: i64 = 0;
+    while k < ARGC {
+        if k > 0 { store8(dst + o, 32); o = o + 1; }
+        let a: i64 = load64(&ARGV + k * 8);
+        if a != 0 {
+            let q: i64 = 0;
+            while load8(a + q) != 0 { store8(dst + o, load8(a + q)); o = o + 1; q = q + 1; }
+        }
+        k = k + 1;
+    }
+    return o;
+}
+
 fn expand_into(src: i64, dst: i64) -> i64 {
     let n: i64 = strlen(src);
     let i: i64 = 0;
@@ -531,6 +565,15 @@ fn expand_into(src: i64, dst: i64) -> i64 {
         } else if c == 36 {
             if load8(src + i + 1) == 63 {
                 o = o + put_i64(dst + o, LAST);
+                i = i + 2;
+            } else if load8(src + i + 1) == 35 {
+                o = o + put_i64(dst + o, ARGC);
+                i = i + 2;
+            } else if load8(src + i + 1) == 64 {
+                o = o + put_args(dst + o);
+                i = i + 2;
+            } else if load8(src + i + 1) == 42 {
+                o = o + put_args(dst + o);
                 i = i + 2;
             } else {
                 let k: i64 = i + 1;
@@ -695,6 +738,9 @@ fn run_simple(line: i64) -> i64 {
         LAST = 0;
         return 0;
     }
+
+    let fk: i64 = sm_find_func(TOKS[0]);
+    if fk >= 0 { return sm_call(fk, n); }
 
     # 通配要在 builtin 之前展开：bash 里 `echo *.txt` 也会展开，参数由 shell 负责，
     # 而 echo 是内建 —— 放后面等于内建永远看不到展开结果（真机口径）。
@@ -1002,6 +1048,8 @@ fn sm_kwlen(p: i64, b: i64, j: i64) -> i64 {
     if sm_at(p, b, j, "fi") == 1 { return 2; }
     if sm_at(p, b, j, "done") == 1 { return 4; }
     if sm_at(p, b, j, "esac") == 1 { return 4; }
+    # `}` 收尾：单行函数 `f() { echo x; }` 要靠它把体和花括号分开
+    if sm_at(p, b, j, "}") == 1 { return 1; }
     return 0;
 }
 
@@ -1074,9 +1122,13 @@ fn sm_split(src: i64, n: i64) -> i64 {
             if b > a {
                 let l2: i64 = sm_strip_hash(src + a, b - a);
                 if l2 > 0 {
-                    # `case x in a) ... ;; esac` 单行写法：解析期就把 in 后的分支展开成段，
-                    # 追加到表尾会打乱顺序（esac 反而排在分支前面）
-                    if sm_first(src + a, l2, "case") == 1 {
+                    # `f() { echo x; }` 单行函数：解析期把头段和体拆开，保持段顺序
+                    let hb: i64 = sm_func_head(src + a, 0, l2);
+                    if hb >= 0 && hb + 1 < l2 {
+                        sm_emit(src, a, a + hb + 1);
+                        sm_lsplit(src, a + hb + 1, a + l2);
+                    }
+                    else if sm_first(src + a, l2, "case") == 1 {
                         let ino: i64 = sm_word_at(src + a, l2, "in", 0);
                         if ino >= 0 && ino + 2 < l2 {
                             sm_emit(src, a, a + ino + 2);
@@ -1146,6 +1198,173 @@ fn sm_next_branch(cur: i64, end: i64) -> i64 {
         j = j + 1;
     }
     return end;
+}
+
+fn name_char(c: i64) -> i64 {
+    if c == 95 { return 1; }
+    if c >= 48 && c <= 57 { return 1; }
+    if c >= 65 && c <= 90 { return 1; }
+    if c >= 97 && c <= 122 { return 1; }
+    return 0;
+}
+
+# 段首是否为 `name() {`，是则返回 `{` 的位置
+fn sm_func_head(p: i64, a: i64, b: i64) -> i64 {
+    let i: i64 = a;
+    if i >= b { return 0 - 1; }
+    if name_char(load8(p + i)) == 0 { return 0 - 1; }
+    while i < b && name_char(load8(p + i)) == 1 { i = i + 1; }
+    while i < b && (load8(p + i) == 32 || load8(p + i) == 9) { i = i + 1; }
+    if i >= b { return 0 - 1; }
+    if load8(p + i) != 40 { return 0 - 1; }
+    i = i + 1;
+    while i < b && (load8(p + i) == 32 || load8(p + i) == 9) { i = i + 1; }
+    if i >= b { return 0 - 1; }
+    if load8(p + i) != 41 { return 0 - 1; }
+    i = i + 1;
+    while i < b && (load8(p + i) == 32 || load8(p + i) == 9) { i = i + 1; }
+    if i >= b { return 0 - 1; }
+    if load8(p + i) != 123 { return 0 - 1; }
+    return i;
+}
+
+fn sm_prefix_eq(t: i64, q: i64, l: i64) -> i64 {
+    let i: i64 = 0;
+    while i < l {
+        if load8(t + i) != load8(q + i) { return 0; }
+        i = i + 1;
+    }
+    if load8(t + l) != 0 { return 0; }
+    return 1;
+}
+
+fn sm_find_func(t: i64) -> i64 {
+    let k: i64 = 0;
+    while k < FNN {
+        if sm_prefix_eq(t, load64(&FNP + k * 8), load64(&FNL + k * 8)) == 1 { return k; }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+fn sm_find_name(p: i64, l: i64) -> i64 {
+    # p 是 `f() {` 段首，不是 0 结尾的名字，只能比前 l 个字节
+    let k: i64 = 0;
+    while k < FNN {
+        if load64(&FNL + k * 8) == l {
+            let q: i64 = load64(&FNP + k * 8);
+            let i: i64 = 0;
+            let eq: i64 = 1;
+            while i < l {
+                if load8(p + i) != load8(q + i) { eq = 0; i = l; }
+                else { i = i + 1; }
+            }
+            if eq == 1 { return k; }
+        }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+# 把 ARGV 写进环境变量 "1".."9"（expand_into 的 $1..$9 走 env_get）
+fn sm_args_export() -> i64 {
+    let q: i64 = 0;
+    while q < 9 {
+        let b: i64 = &FB;
+        store8(b, 48 + q + 1);
+        store8(b + 1, 61);
+        let nb2: i64 = 2;
+        let a: i64 = load64(&ARGV + q * 8);
+        if a != 0 {
+            let t: i64 = 0;
+            while load8(a + t) != 0 { store8(b + nb2, load8(a + t)); nb2 = nb2 + 1; t = t + 1; }
+        }
+        store8(b + nb2, 0);
+        sh_setenv(b);
+        q = q + 1;
+    }
+    return 0;
+}
+
+fn sm_call(fk: i64, n: i64) -> i64 {
+    let dep: i64 = FCD;
+    if dep >= 8 {
+        print("msh: 函数嵌套超过 8 层
+");
+        LAST = 1;
+        return 1;
+    }
+    # 备份外层行缓冲与分段表
+    memcpy(&WSV + dep * 2048, &WB, 2048);
+    let gq: i64 = 0;
+    while gq < 16 {
+        store64(&GSP + (dep * 16 + gq) * 8, load64(&SEGP + gq * 8));
+        store64(&GSK + (dep * 16 + gq) * 8, load64(&SEGK + gq * 8));
+        gq = gq + 1;
+    }
+    store64(&GSN + dep * 8, SEGAN);
+    let base: i64 = dep * 10;
+    store64(&FSV + base * 8, ARGC);
+    let s: i64 = 1;
+    while s <= 9 { store64(&FSV + (base + s) * 8, load64(&ARGV + (s - 1) * 8)); s = s + 1; }
+    ARGC = n - 1;
+    if ARGC > 9 { ARGC = 9; }
+    let k: i64 = 0;
+    while k < 9 {
+        if k + 1 < n { store64(&ARGV + k * 8, load64(&TOKS + (k + 1) * 8)); }
+        else { store64(&ARGV + k * 8, 0); }
+        k = k + 1;
+    }
+    sm_args_export();
+    FCD = dep + 1;
+    RETFLAG = 0;
+    RETV = 0;
+    sm_exec(load64(&FNS + fk * 8), load64(&FNE + fk * 8));
+    FCD = dep;
+    ARGC = load64(&FSV + base * 8);
+    let s2: i64 = 1;
+    while s2 <= 9 { store64(&ARGV + (s2 - 1) * 8, load64(&FSV + (base + s2) * 8)); s2 = s2 + 1; }
+    sm_args_export();
+    memcpy(&WB, &WSV + dep * 2048, 2048);
+    let gq2: i64 = 0;
+    while gq2 < 16 {
+        store64(&SEGP + gq2 * 8, load64(&GSP + (dep * 16 + gq2) * 8));
+        store64(&SEGK + gq2 * 8, load64(&GSK + (dep * 16 + gq2) * 8));
+        gq2 = gq2 + 1;
+    }
+    SEGAN = load64(&GSN + dep * 8);
+    if RETFLAG == 1 { LAST = RETV; RETFLAG = 0; }
+    return LAST;
+}
+
+# 识别并登记函数定义；命中就把 SMNX 指到 `}` 之后
+fn sm_func_def(i: i64) -> i64 {
+    let p: i64 = SMLN[i];
+    let l: i64 = SMLL[i];
+    let hb: i64 = sm_func_head(p, 0, l);
+    if hb < 0 { return 0; }
+    if hb + 1 < l { sm_lsplit(p, hb + 1, l); }
+    let ni: i64 = 0;
+    while ni < l && name_char(load8(p + ni)) == 1 { ni = ni + 1; }
+    let j: i64 = i + 1;
+    let e: i64 = 0 - 1;
+    while j < SMN && e < 0 {
+        if sm_first(SMLN[j], SMLL[j], "}") == 1 { e = j; }
+        else { j = j + 1; }
+    }
+    if e < 0 { return 0; }
+    let fk: i64 = sm_find_name(p, ni);
+    if fk < 0 {
+        if FNN >= 64 { return 0; }
+        fk = FNN;
+        FNN = FNN + 1;
+    }
+    store64(&FNP + fk * 8, p);
+    store64(&FNL + fk * 8, ni);
+    store64(&FNS + fk * 8, i + 1);
+    store64(&FNE + fk * 8, e);
+    SMNX = e + 1;
+    return 1;
 }
 
 fn sm_run_line(i: i64) -> i64 {
@@ -1364,6 +1583,17 @@ fn sm_for(i: i64, upto: i64) -> i64 {
     let ls: i64 = ve;
     if ino >= 0 { ls = ino + 2; }
     sm_copy(lo, p, ls, e2);
+    # 列表要先展开再切词：`for v in $@` 不展开的话会把 "$@" 当成一个词
+    let hs: i64 = 0;
+    let hq: i64 = 0;
+    while load8(lo + hq) != 0 {
+        if load8(lo + hq) == 36 || load8(lo + hq) == 31 { hs = 1; }
+        hq = hq + 1;
+    }
+    if hs == 1 {
+        expand_into(lo, &NBF);
+        strcpy(lo, &NBF);
+    }
     let nv: i64 = 0;
     if strlen(lo) > 0 { nv = sh_split(lo, no); }
     if nv > 16 { nv = 16; }
@@ -1385,14 +1615,32 @@ fn sm_exec(i0: i64, upto: i64) -> i64 {
     let i: i64 = i0;
     let run: i64 = 1;
     while i < upto && run == 1 {
-        if sm_close(i) == 1 {
+        if RETFLAG == 1 { run = 0; }
+        if run == 1 && sm_close(i) == 1 {
             SMNX = i;
             run = 0;
         }
         if run == 1 {
             let p: i64 = SMLN[i];
             let l: i64 = SMLL[i];
-            if sm_first(p, l, "if") == 1 { sm_if(i, upto); i = SMNX + 1; }
+            if sm_func_def(i) == 1 { i = SMNX; }
+            else if sm_first(p, l, "return") == 1 {
+                let of: i64 = sm_after(p, l, "return");
+                let v: i64 = 0;
+                let dig: i64 = 0;
+                let q: i64 = of;
+                while q < l && load8(p + q) >= 48 && load8(p + q) <= 57 { v = v * 10 + load8(p + q) - 48; dig = 1; q = q + 1; }
+                if dig == 1 && q == l {
+                    RETV = v;
+                } else {
+                    if of < l { sm_copy(&CND, p, of, l); sm_run_text(&CND); RETV = LAST; }
+                    else { RETV = LAST; }
+                }
+                RETFLAG = 1;
+                SMNX = i;
+                run = 0;
+            }
+            else if sm_first(p, l, "if") == 1 { sm_if(i, upto); i = SMNX + 1; }
             else if sm_first(p, l, "while") == 1 { sm_while(i, upto, 0); i = SMNX + 1; }
             else if sm_first(p, l, "until") == 1 { sm_while(i, upto, 1); i = SMNX + 1; }
             else if sm_first(p, l, "for") == 1 { sm_for(i, upto); i = SMNX + 1; }
