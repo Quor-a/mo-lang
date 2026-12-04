@@ -36,6 +36,10 @@ var WSV: [16384] byte = 0;
 var GSP: [128] i64 = 0;
 var GSK: [128] i64 = 0;
 var GSN: [8] i64 = 0;
+# 命令替换 $( ) 的缓冲
+var CSB: [8192] byte = 0;
+var CSC: [4096] byte = 0;
+var RDB: [4096] byte = 0;
 var OUT: [262144] byte = 0;
 
 # 打印上一条命令的退出码
@@ -295,6 +299,7 @@ fn sh_segments(line: i64) -> i64 {
     let sq: i64 = 0;
     let dq: i64 = 0;
     let bs: i64 = 0;
+    let pd: i64 = 0;
     while load8(line + i) != 0 {
         let c: i64 = load8(line + i);
         if bs == 1 { bs = 0; }
@@ -306,7 +311,11 @@ fn sh_segments(line: i64) -> i64 {
             if sq == 0 { if dq == 1 { dq = 0; } else { dq = 1; } }
         }
         else if sq == 0 && dq == 0 {
-            if c == 59 {
+            # `$( ... )` 内部是独立小脚本，里面的 ; && || 不能在本层切开
+            if c == 36 && load8(line + i + 1) == 40 { pd = pd + 1; }
+            else if c == 41 && pd > 0 { pd = pd - 1; }
+            else if pd > 0 { }
+            else if c == 59 {
                 store8(line + i, 0);
                 if SEGN < 15 {
                     store64(&SEGP + SEGN * 8, line + i + 1);
@@ -495,20 +504,23 @@ var XS: i64 = 0;
 
 fn put_i64(dst: i64, v: i64) -> i64 {
     if v == 0 { store8(dst, 48); store8(dst + 1, 0); return 1; }
-    let k: i64 = 0;
+    let o: i64 = 0;
     let x: i64 = v;
+    # 负数要带减号：$(( -5 + 2 )) 这类算术结果经常是负的
+    if x < 0 { store8(dst, 45); o = 1; x = 0 - x; }
+    let k: i64 = 0;
     while x > 0 {
-        store8(&XB + 8000 + k, 48 + (x % 10));
+        store8(&XB + 8000 + k, 48 + (x - (x / 10) * 10));
         x = x / 10;
         k = k + 1;
     }
     let i: i64 = 0;
     while i < k {
-        store8(dst + i, load8(&XB + 8000 + (k - 1 - i)));
+        store8(dst + o + i, load8(&XB + 8000 + (k - 1 - i)));
         i = i + 1;
     }
-    store8(dst + k, 0);
-    return k;
+    store8(dst + o + k, 0);
+    return o + k;
 }
 
 fn env_get(name: i64, dst: i64) -> i64 {
@@ -537,6 +549,202 @@ fn env_get(name: i64, dst: i64) -> i64 {
 }
 
 # 把 $VAR / $? 展开进 dst（可处理值中间出现的变量），返回写入长度
+# 从 `(` 之后开始找配对的 `)`
+fn find_paren(src: i64, start: i64) -> i64 {
+    let d: i64 = 1;
+    let i: i64 = start;
+    let sq: i64 = 0;
+    let dq: i64 = 0;
+    while load8(src + i) != 0 {
+        let c: i64 = load8(src + i);
+        if c == 39 { if dq == 0 { sq = 1 - sq; } }
+        else if c == 34 { if sq == 0 { dq = 1 - dq; } }
+        else if sq == 0 && dq == 0 {
+            if c == 40 { d = d + 1; }
+            if c == 41 {
+                d = d - 1;
+                if d == 0 { return i; }
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# ---------------------------------------------------------------- 算术 $(( ))
+var AEX: i64 = 0;
+var APOS: i64 = 0;
+
+fn ar_skip() -> i64 {
+    while load8(AEX + APOS) == 32 { APOS = APOS + 1; }
+    return 0;
+}
+
+fn ar_name_ch(c: i64) -> i64 {
+    if c == 95 { return 1; }
+    if c >= 48 && c <= 57 { return 1; }
+    if c >= 65 && c <= 90 { return 1; }
+    if c >= 97 && c <= 122 { return 1; }
+    return 0;
+}
+
+fn ar_or() -> i64 {
+    let v: i64 = ar_and();
+    let go: i64 = 1;
+    while go == 1 {
+        ar_skip();
+        if load8(AEX + APOS) == 124 && load8(AEX + APOS + 1) == 124 {
+            APOS = APOS + 2;
+            let r: i64 = ar_and();
+            if v != 0 { v = 1; } else if r != 0 { v = 1; } else { v = 0; }
+        } else { go = 0; }
+    }
+    return v;
+}
+
+fn ar_and() -> i64 {
+    let v: i64 = ar_cmp();
+    let go: i64 = 1;
+    while go == 1 {
+        ar_skip();
+        if load8(AEX + APOS) == 38 && load8(AEX + APOS + 1) == 38 {
+            APOS = APOS + 2;
+            let r: i64 = ar_cmp();
+            if v != 0 && r != 0 { v = 1; } else { v = 0; }
+        } else { go = 0; }
+    }
+    return v;
+}
+
+fn ar_cmp() -> i64 {
+    let v: i64 = ar_add();
+    let go: i64 = 1;
+    while go == 1 {
+        ar_skip();
+        let c: i64 = load8(AEX + APOS);
+        let c2: i64 = load8(AEX + APOS + 1);
+        if c == 60 && c2 == 61 { APOS = APOS + 2; let r: i64 = ar_add(); if v <= r { v = 1; } else { v = 0; } }
+        else if c == 62 && c2 == 61 { APOS = APOS + 2; let r: i64 = ar_add(); if v >= r { v = 1; } else { v = 0; } }
+        else if c == 61 && c2 == 61 { APOS = APOS + 2; let r: i64 = ar_add(); if v == r { v = 1; } else { v = 0; } }
+        else if c == 33 && c2 == 61 { APOS = APOS + 2; let r: i64 = ar_add(); if v != r { v = 1; } else { v = 0; } }
+        else if c == 60 { APOS = APOS + 1; let r: i64 = ar_add(); if v < r { v = 1; } else { v = 0; } }
+        else if c == 62 { APOS = APOS + 1; let r: i64 = ar_add(); if v > r { v = 1; } else { v = 0; } }
+        else { go = 0; }
+    }
+    return v;
+}
+
+fn ar_add() -> i64 {
+    let v: i64 = ar_mul();
+    let go: i64 = 1;
+    while go == 1 {
+        ar_skip();
+        let c: i64 = load8(AEX + APOS);
+        if c == 43 { APOS = APOS + 1; v = v + ar_mul(); }
+        else if c == 45 { APOS = APOS + 1; v = v - ar_mul(); }
+        else { go = 0; }
+    }
+    return v;
+}
+
+fn ar_mul() -> i64 {
+    let v: i64 = ar_prim();
+    let go: i64 = 1;
+    while go == 1 {
+        ar_skip();
+        let c: i64 = load8(AEX + APOS);
+        if c == 42 { APOS = APOS + 1; v = v * ar_prim(); }
+        else if c == 47 {
+            APOS = APOS + 1;
+            let r: i64 = ar_prim();
+            if r != 0 { v = v / r; } else { v = 0; }
+        }
+        else if c == 37 {
+            APOS = APOS + 1;
+            let r: i64 = ar_prim();
+            if r != 0 { v = v - (v / r) * r; } else { v = 0; }
+        }
+        else { go = 0; }
+    }
+    return v;
+}
+
+fn ar_prim() -> i64 {
+    ar_skip();
+    let c: i64 = load8(AEX + APOS);
+    if c == 40 {
+        APOS = APOS + 1;
+        let v: i64 = ar_or();
+        ar_skip();
+        if load8(AEX + APOS) == 41 { APOS = APOS + 1; }
+        return v;
+    }
+    if c == 45 {
+        APOS = APOS + 1;
+        return 0 - ar_prim();
+    }
+    if c == 33 {
+        APOS = APOS + 1;
+        if ar_prim() == 0 { return 1; }
+        return 0;
+    }
+    if c >= 48 && c <= 57 {
+        let v: i64 = 0;
+        while load8(AEX + APOS) >= 48 && load8(AEX + APOS) <= 57 {
+            v = v * 10 + load8(AEX + APOS) - 48;
+            APOS = APOS + 1;
+        }
+        return v;
+    }
+    if c == 36 { APOS = APOS + 1; }
+    let st: i64 = APOS;
+    if ar_name_ch(load8(AEX + APOS)) == 0 { return 0; }
+    while ar_name_ch(load8(AEX + APOS)) == 1 { APOS = APOS + 1; }
+    let l: i64 = APOS - st;
+    memcpy(&NB, AEX + st, l);
+    store8(&NB + l, 0);
+    let r: i64 = env_get(&NB, &NBF);
+    if r <= 0 { return 0; }
+    return atoi(&NBF);
+}
+
+fn arith_eval(expr: i64) -> i64 {
+    AEX = expr;
+    APOS = 0;
+    return ar_or();
+}
+
+# 在子进程里跑一段脚本，把它的 stdout 收回来（bash 的 $( ) 语义：去掉尾部换行）
+fn cmd_capture(cmd: i64, dst: i64) -> i64 {
+    let fds: [2] i64 = 0;
+    if sh_pipe(&fds) < 0 { store8(dst, 0); return 0; }
+    let pid: i64 = sh_fork();
+    if pid == 0 {
+        sh_close(fds[0]);
+        sh_dup2(fds[1], 1);
+        sh_close(fds[1]);
+        run_script(cmd);
+        if SH_OUTN > 0 { syscall(1, 1, SH_OUT, SH_OUTN, 0, 0, 0); }
+        sh_exit(0);
+    }
+    sh_close(fds[1]);
+    let n: i64 = 0;
+    while 1 {
+        let r: i64 = syscall(0, fds[0], &RDB, 4096, 0, 0, 0);
+        if r <= 0 { break; }
+        if n + r < 8000 {
+            memcpy(&CSB + n, &RDB, r);
+            n = n + r;
+        }
+    }
+    sh_close(fds[0]);
+    sh_wait(pid);
+    while n > 0 && load8(&CSB + n - 1) == 10 { n = n - 1; }
+    memcpy(dst, &CSB, n);
+    store8(dst + n, 0);
+    return n;
+}
+
 fn put_args(dst: i64) -> i64 {
     let o: i64 = 0;
     let k: i64 = 0;
@@ -569,6 +777,39 @@ fn expand_into(src: i64, dst: i64) -> i64 {
             } else if load8(src + i + 1) == 35 {
                 o = o + put_i64(dst + o, ARGC);
                 i = i + 2;
+            } else if load8(src + i + 1) == 40 {
+                if load8(src + i + 2) == 40 {
+                    # $(( ... )) 算术：内层从 i+3 开始，先找 expr 自己的 `)`，再吃掉外层的
+                    let aopen: i64 = i + 3;
+                    let aclose: i64 = find_paren(src, aopen);
+                    if aclose < 0 {
+                        store8(dst + o, load8(src + i));
+                        o = o + 1;
+                        i = i + 1;
+                    } else {
+                        let an: i64 = aclose - aopen;
+                        if an > 4000 { an = 4000; }
+                        memcpy(&CSC, src + aopen, an);
+                        store8(&CSC + an, 0);
+                        o = o + put_i64(dst + o, arith_eval(&CSC));
+                        i = aclose + 2;
+                    }
+                } else {
+                let open: i64 = i + 2;
+                let close: i64 = find_paren(src, open);
+                if close < 0 {
+                    store8(dst + o, load8(src + i));
+                    o = o + 1;
+                    i = i + 1;
+                } else {
+                    let cn: i64 = close - open;
+                    if cn > 4000 { cn = 4000; }
+                    memcpy(&CSC, src + open, cn);
+                    store8(&CSC + cn, 0);
+                    o = o + cmd_capture(&CSC, dst + o);
+                    i = close + 1;
+                }
+                }
             } else if load8(src + i + 1) == 64 {
                 o = o + put_args(dst + o);
                 i = i + 2;

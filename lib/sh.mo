@@ -204,6 +204,26 @@ fn sh_split(line: i64, toks: i64) -> i64 {
                     let d: i64 = load8(line + i);
                     if d == 32 { break; }
                     if d == 9 { break; }
+                    # `$(` 是命令替换，内部是独立的小脚本：空格/引号都不参与本层分词，
+                    # 原样带进 token，交给 expand_into 去执行
+                    if d == 36 && load8(line + i + 1) == 40 {
+                        store8(&buf + j, 36);
+                        j = j + 1;
+                        i = i + 1;
+                        let pd: i64 = 0;
+                        while load8(line + i) != 0 {
+                            let e2: i64 = load8(line + i);
+                            store8(&buf + j, e2);
+                            j = j + 1;
+                            if e2 == 40 { pd = pd + 1; }
+                            if e2 == 41 {
+                                pd = pd - 1;
+                                i = i + 1;
+                                if pd == 0 { break; }
+                            } else { i = i + 1; }
+                        }
+                        continue;
+                    }
                     if d == 34 {                      # 双引号
                         i = i + 1;
                         while load8(line + i) != 34 {
