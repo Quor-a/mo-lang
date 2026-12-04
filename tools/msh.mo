@@ -1374,6 +1374,66 @@ fn run_simple(line: i64) -> i64 {
         i = i + 1;
     }
     if p > 0 {
+        # 管道左段的 `<`（`cat < f | head`）：左段不走 run_simple，以前会把 `<`
+        # 直接当参数交给 cat。这里先 dup2 到 fd0，再删掉这两个 token。
+        let rl: i64 = 0 - 1;
+        let ql: i64 = 0;
+        while ql < p {
+            if streq(TOKS[ql], "<") == 1 { rl = ql; }
+            ql = ql + 1;
+        }
+        let savl: i64 = 0 - 1;
+        let fdl: i64 = 0 - 1;
+        if rl >= 0 && rl + 1 < p {
+            let pl: i64 = TOKS[rl + 1];
+            fdl = syscall(2, pl, 0, 0, 0, 0);
+            if fdl < 0 {
+                print("msh: cannot open ");
+                print(pl);
+                print_nl();
+                LAST = 1;
+                return 1;
+            }
+            savl = syscall(32, 0, 0, 0, 0, 0);
+            if savl >= 0 { sh_dup2(fdl, 0); }
+            let kl: i64 = rl;
+            while kl + 2 < n {
+                store64(&TOKS + kl * 8, load64(&TOKS + (kl + 2) * 8));
+                kl = kl + 1;
+            }
+            store64(&TOKS + (n - 2) * 8, 0);
+            n = n - 2;
+            p = p - 2;
+        }
+        # 管道左段的 `N>&M`（`cmd 2>&1 | cat`）：fd 复制，只删一个 token
+        let rd2: i64 = 0 - 1;
+        let rds2: i64 = 1;
+        let qd: i64 = 0;
+        while qd < p {
+            let td: i64 = TOKS[qd];
+            let ld: i64 = strlen(td);
+            if ld == 4 && load8(td) >= 48 && load8(td) <= 50 && load8(td + 1) == 62 && load8(td + 2) == 38 && load8(td + 3) >= 48 && load8(td + 3) <= 50 {
+                rd2 = qd;
+                rds2 = load8(td) - 48;
+                let dd: i64 = 0;
+                let safed: i64 = 0;
+                dd = syscall(32, rds2, 0, 0, 0, 0, 0);
+                if dd >= 0 { sh_dup2(load8(td + 3) - 48, rds2); safed = dd; }
+                if safed >= 0 {
+                    let kd: i64 = rd2;
+                    while kd + 1 < n {
+                        store64(&TOKS + kd * 8, load64(&TOKS + (kd + 1) * 8));
+                        kd = kd + 1;
+                    }
+                    store64(&TOKS + (n - 1) * 8, 0);
+                    n = n - 1;
+                    p = p - 1;
+                    syscall(3, safed, 0, 0, 0, 0, 0);
+                }
+                rd2 = 0 - 1;
+            }
+            qd = qd + 1;
+        }
         # 管道左段的 `N>file`（真机 `ls /nonexist 2>/dev/null | wc -l` 会把 `2>`
         # 当文件名传下去）。左段不走 run_simple，所以在这里先 dup2 到 fd2，
         # 再把这俩 token 从左段删掉 —— `|` 与右段随整体左移 2 格。
