@@ -218,9 +218,12 @@ fn sh_split(line: i64, toks: i64) -> i64 {
                             i = i + 1;
                             while load8(line + i) != 39 {
                                 if load8(line + i) == 0 { break; }
-                                # 单引号里的 $ 不展开：$ 先存成 0x1F 占位，
-                                # expand_into 遇到占位再还原成 $（bash 语义）
+                                # 单引号里的 $ 不展开、* 和 ? 不参与通配：
+                                # 分别存成 0x1F / 0x1E / 0x1D 占位，
+                                # 展开阶段不还原，执行前统一 unquote 还原字面值。
                                 if load8(line + i) == 36 { store8(&buf + j, 31); }
+                                else if load8(line + i) == 42 { store8(&buf + j, 30); }
+                                else if load8(line + i) == 63 { store8(&buf + j, 29); }
                                 else { store8(&buf + j, load8(line + i)); }
                                 j = j + 1;
                                 i = i + 1;

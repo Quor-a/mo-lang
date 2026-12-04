@@ -3,7 +3,9 @@
 #   ./bin/moc examples/mosh.mo /tmp/mosh.elf && /tmp/mosh.elf
 #
 # 支持：外部命令、管道 a|b、重定向 > >>、内建 cd/pwd/echo/help/exit/env/which、
-#       $? 上一条退出码、引号与转义、* 与 ? 通配符。
+#       test/[、printf、$? 上一条退出码、引号与转义、* 与 ? 通配符，
+#       以及 if/then/elif/else/fi、while/until/do/done、for/in/do/done。
+# 不支持：case、函数定义、$( )、$(( ))、{ } 块、子 shell。
 #
 # 它证明墨语言能写"系统软件"而不只是"应用程序"：
 # 全部能力来自 fork/execve/wait/pipe/dup2 五个系统调用，没有 libc。
@@ -110,13 +112,24 @@ fn builtin(n: i64) -> i64 {
         return 1;
     }
     if streq(a0, "status") == 1 { show_status(); return 1; }
+    if streq(a0, "test") == 1 { LAST = sh_test(1, n); return 1; }
+    if streq(a0, "[") == 1 {
+        let e: i64 = n;
+        if n > 1 && streq(TOKS[n - 1], "]") == 1 { e = n - 1; }
+        if e == n { print("[: missing ]\n"); LAST = 2; return 1; }
+        LAST = sh_test(1, e);
+        return 1;
+    }
+    if streq(a0, "printf") == 1 { LAST = sh_printf(1, n); return 1; }
     return 0;
 }
 
 # 按 * / ? 展开**最后一个**参数（够演示 glob 的实际用法）
-fn try_glob(n: i64) -> i64 {
-    if n < 1 { return n; }
-    let pat: i64 = TOKS[n - 1];
+var GB: [64] i64 = 0;     # 展开后的参数指针
+var GMISS: i64 = 0;
+
+# 展开一个带 * / ? 的模式，结果追加到 GB[cnt...]；返回新的计数
+fn glob_one(pat: i64, cnt0: i64) -> i64 {
     let has: i64 = 0;
     let i: i64 = 0;
     while load8(pat + i) != 0 {
@@ -124,9 +137,7 @@ fn try_glob(n: i64) -> i64 {
         if load8(pat + i) == 63 { has = 1; }
         i = i + 1;
     }
-    if has == 0 { return n; }
-    # 拆目录：/tmp/mr.* → dir="/tmp" pat="mr.*"；mr.* → dir="."。
-    # 旧实现只 dir_open(".")，所以带斜杠的通配一律 no match。
+    if has == 0 { return cnt0; }
     let sl: i64 = 0 - 1;
     let i2: i64 = 0;
     while load8(pat + i2) != 0 {
@@ -153,13 +164,11 @@ fn try_glob(n: i64) -> i64 {
         store8(&dp, 46);
         store8(&dp + 1, 0);
     }
-    let r0: i64 = dir_open(&dp);
-    if r0 < 0 { return n; }
+    if dir_open(&dp) < 0 { return cnt0; }
     let nm: [256] byte = 0;
-    let tyv: [1] i64 = 0;
-    let cnt: i64 = 0;
     let hit: [512] byte = 0;
-    while dir_next(&nm, &tyv) == 1 {
+    let cnt: i64 = cnt0;
+    while dir_next(&nm, 0) == 1 {
         if fnmatch(pn, &nm) == 1 {
             if haspre == 1 {
                 let pl: i64 = strlen(&pre);
@@ -170,14 +179,73 @@ fn try_glob(n: i64) -> i64 {
             } else {
                 memcpy(&hit, &nm, strlen(&nm) + 1);
             }
-            if cnt == 0 { store64(&TOKS + (n - 1) * 8, str_dup(&hit)); }
-            else { if n < 63 { store64(&TOKS + n * 8, str_dup(&hit)); n = n + 1; } }
-            cnt = cnt + 1;
+            if cnt < 63 {
+                store64(&GB + cnt * 8, str_dup(&hit));
+                cnt = cnt + 1;
+            }
         }
     }
     dir_close();
-    if cnt == 0 { print("no match: "); print(pat); print_nl(); }
-    return n;
+    return cnt;
+}
+
+# 把 GB[from..to) 按字节序排 —— bash 的 glob 是排序过的，
+# 不排序的话 readdir 的顺序会让同一脚本在 msh 下输出不同结果。
+fn gb_sort(from: i64, to: i64) -> i64 {
+    let i: i64 = from;
+    while i < to {
+        let j: i64 = from;
+        while j + 1 < to {
+            let a: i64 = GB[j];
+            let b: i64 = GB[j + 1];
+            let k: i64 = 0;
+            let sw: i64 = 0;
+            let stop: i64 = 0;
+            while stop == 0 {
+                let ca: i64 = load8(a + k);
+                let cb: i64 = load8(b + k);
+                if ca == 0 && cb == 0 { stop = 1; }
+                else if ca == 0 { sw = 1; stop = 1; }
+                else if cb == 0 { stop = 1; }
+                else if ca > cb { sw = 1; stop = 1; }
+                else if ca < cb { stop = 1; }
+                k = k + 1;
+            }
+            if sw == 1 {
+                store64(&GB + j * 8, b);
+                store64(&GB + j * 8 + 8, a);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn try_glob(n: i64) -> i64 {
+    let i: i64 = 0;
+    let c: i64 = 0;
+    while i < n {
+        let pat: i64 = TOKS[i];
+        let c2: i64 = glob_one(pat, c);
+        if c2 == c {
+            # 没匹配到：按 POSIX 默认原样保留（bash 的默认行为）
+            if c < 63 {
+                store64(&GB + c * 8, pat);
+                c = c + 1;
+            }
+        } else {
+            gb_sort(c, c2);
+            c = c2;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < c {
+        store64(&TOKS + i * 8, load64(&GB + i * 8));
+        i = i + 1;
+    }
+    return c;
 }
 
 
@@ -515,6 +583,37 @@ fn sh_expand(n: i64) -> i64 {
     return n;
 }
 
+# 单引号里的 * / ? 在执行前才还原字面值（0x1E / 0x1D 占位）——
+# 提前还原的话 try_glob 会把它们当通配符展开（bash 里 echo '*' 是字面量）
+var UB: [16384] byte = 0;
+var UO: i64 = 0;
+
+fn unq(t: i64) -> i64 {
+    let i: i64 = 0;
+    let has: i64 = 0;
+    while load8(t + i) != 0 {
+        let c: i64 = load8(t + i);
+        if c == 29 || c == 30 { has = 1; }
+        i = i + 1;
+    }
+    if has == 0 { return t; }
+    if UO > 16000 { UO = 0; }
+    let d: i64 = &UB + UO;
+    let o: i64 = 0;
+    i = 0;
+    while load8(t + i) != 0 {
+        let c2: i64 = load8(t + i);
+        if c2 == 30 { store8(d + o, 42); }
+        else if c2 == 29 { store8(d + o, 63); }
+        else { store8(d + o, c2); }
+        o = o + 1;
+        i = i + 1;
+    }
+    store8(d + o, 0);
+    UO = UO + o + 1;
+    return d;
+}
+
 fn dump_env() -> i64 {
     let i: i64 = 0;
     while i < SH_NENV {
@@ -600,11 +699,586 @@ fn run_simple(line: i64) -> i64 {
     # 通配要在 builtin 之前展开：bash 里 `echo *.txt` 也会展开，参数由 shell 负责，
     # 而 echo 是内建 —— 放后面等于内建永远看不到展开结果（真机口径）。
     n = try_glob(n);
+    UO = 0;
+    let u: i64 = 0;
+    while u < n {
+        store64(&TOKS + u * 8, unq(TOKS[u]));
+        u = u + 1;
+    }
     if builtin(n) == 1 { return LAST; }
 
     LAST = sh_run(&TOKS);
     if LAST == 127 { print("msh: command not found\n"); }
     else { if LAST == 126 { print("msh: cannot exec\n"); } }
+    return LAST;
+}
+
+# ---------------------------------------------------------------- test / printf
+var NBF: [2048] byte = 0;
+
+fn t_isdir(p: i64) -> i64 {
+    if dir_open(p) < 0 { return 0; }
+    dir_close();
+    return 1;
+}
+
+fn t_access(p: i64, mode: i64) -> i64 {
+    if syscall(21, p, mode, 0, 0, 0, 0) == 0 { return 0; }
+    return 1;
+}
+
+# test 原子：1 参数（非空）、2 参数（! / 一元）、3 参数（二元）
+fn sh_test(b: i64, e: i64) -> i64 {
+    if e - b <= 0 { return 1; }
+    # -o 最松，先切
+    let o: i64 = b + 1;
+    while o < e - 1 {
+        if streq(TOKS[o], "-o") == 1 {
+            if sh_test(b, o) == 0 { return 0; }
+            return sh_test(o + 1, e);
+        }
+        o = o + 1;
+    }
+    # -a 次之（只在中间位置才当逻辑与，避免和 `test -a file` 混淆）
+    if e - b >= 4 {
+        let a: i64 = b + 1;
+        while a < e - 1 {
+            if streq(TOKS[a], "-a") == 1 {
+                if sh_test(b, a) != 0 && sh_test(a + 1, e) != 0 { return 0; }
+                return 1;
+            }
+            a = a + 1;
+        }
+    }
+    if e - b == 1 { if strlen(TOKS[b]) > 0 { return 0; } return 1; }
+    if e - b == 2 {
+        if streq(TOKS[b], "!") == 1 { if sh_test(b + 1, e) != 0 { return 0; } return 1; }
+        let a1: i64 = TOKS[b];
+        let x1: i64 = TOKS[b + 1];
+        if streq(a1, "-z") == 1 { if strlen(x1) == 0 { return 0; } return 1; }
+        if streq(a1, "-n") == 1 { if strlen(x1) > 0 { return 0; } return 1; }
+        if streq(a1, "-e") == 1 || streq(a1, "-a") == 1 { if exists(x1) == 1 { return 0; } return 1; }
+        if streq(a1, "-f") == 1 { if is_file(x1) == 1 { return 0; } return 1; }
+        if streq(a1, "-d") == 1 { if is_dir(x1) == 1 { return 0; } return 1; }
+        if streq(a1, "-s") == 1 { if stat_size(x1) > 0 { return 0; } return 1; }
+        if streq(a1, "-r") == 1 { return t_access(x1, 4); }
+        if streq(a1, "-w") == 1 { return t_access(x1, 2); }
+        if streq(a1, "-x") == 1 { return t_access(x1, 1); }
+        return 1;
+    }
+    if e - b == 3 {
+        if streq(TOKS[b], "!") == 1 { if sh_test(b + 1, e) != 0 { return 0; } return 1; }
+        let l: i64 = TOKS[b];
+        let op: i64 = TOKS[b + 1];
+        let r: i64 = TOKS[b + 2];
+        if streq(op, "=") == 1 || streq(op, "==") == 1 { if streq(l, r) == 1 { return 0; } return 1; }
+        if streq(op, "!=") == 1 { if streq(l, r) == 1 { return 1; } return 0; }
+        let nl: i64 = atoi(l);
+        let nr: i64 = atoi(r);
+        if streq(op, "-eq") == 1 { if nl == nr { return 0; } return 1; }
+        if streq(op, "-ne") == 1 { if nl != nr { return 0; } return 1; }
+        if streq(op, "-lt") == 1 { if nl < nr { return 0; } return 1; }
+        if streq(op, "-le") == 1 { if nl <= nr { return 0; } return 1; }
+        if streq(op, "-gt") == 1 { if nl > nr { return 0; } return 1; }
+        if streq(op, "-ge") == 1 { if nl >= nr { return 0; } return 1; }
+        return 1;
+    }
+    return 1;
+}
+
+# 十六进制（printf %x 需要，str.mo 只有十进制）
+fn put_hex(dst: i64, v: i64) -> i64 {
+    if v == 0 { store8(dst, 48); store8(dst + 1, 0); return 1; }
+    let tmp: [16] byte = 0;
+    let n: i64 = 0;
+    let x: i64 = v;
+    while x > 0 {
+        let d: i64 = x - (x / 16) * 16;
+        let c: i64 = 48;
+        if d >= 10 { c = 87; }
+        store8(&tmp + n, c + d);
+        n = n + 1;
+        x = x / 16;
+    }
+    let i: i64 = 0;
+    while i < n { store8(dst + i, load8(&tmp + (n - 1 - i))); i = i + 1; }
+    store8(dst + n, 0);
+    return n;
+}
+
+fn sh_printf(b: i64, e: i64) -> i64 {
+    if b >= e { return 0; }
+    let fmt: i64 = TOKS[b];
+    let ai: i64 = b + 1;
+    let o: i64 = 0;
+    let i: i64 = 0;
+    while load8(fmt + i) != 0 {
+        let c: i64 = load8(fmt + i);
+        if c == 92 {
+            i = i + 1;
+            let c2: i64 = load8(fmt + i);
+            if c2 == 110 { store8(&NBF + o, 10); o = o + 1; }
+            else if c2 == 116 { store8(&NBF + o, 9); o = o + 1; }
+            else if c2 == 114 { store8(&NBF + o, 13); o = o + 1; }
+            else if c2 == 92 { store8(&NBF + o, 92); o = o + 1; }
+            else if c2 == 48 { store8(&NBF + o, 0); o = o + 1; }
+            else { store8(&NBF + o, 92); o = o + 1; store8(&NBF + o, c2); o = o + 1; }
+            i = i + 1;
+        } else if c == 37 {
+            i = i + 1;
+            let sc: i64 = load8(fmt + i);
+            if sc == 37 { store8(&NBF + o, 37); o = o + 1; }
+            else if sc == 115 {
+                if ai < e {
+                    let sl: i64 = strlen(TOKS[ai]);
+                    if sl > 0 { strcpy(&NBF + o, TOKS[ai]); }
+                    o = o + sl;
+                    ai = ai + 1;
+                }
+            }
+            else if sc == 100 || sc == 105 {
+                if ai < e { o = o + put_i64(&NBF + o, atoi(TOKS[ai])); ai = ai + 1; }
+            }
+            else if sc == 120 || sc == 88 {
+                if ai < e { o = o + put_hex(&NBF + o, atoi(TOKS[ai])); ai = ai + 1; }
+            }
+            else if sc == 99 {
+                if ai < e { store8(&NBF + o, load8(TOKS[ai])); o = o + 1; ai = ai + 1; }
+            }
+            else if sc == 98 {
+                if ai < e {
+                    let sl2: i64 = strlen(TOKS[ai]);
+                    if sl2 > 0 { strcpy(&NBF + o, TOKS[ai]); }
+                    o = o + sl2;
+                    ai = ai + 1;
+                }
+            }
+            else { store8(&NBF + o, 37); o = o + 1; store8(&NBF + o, sc); o = o + 1; }
+            i = i + 1;
+        } else {
+            store8(&NBF + o, c); o = o + 1; i = i + 1;
+        }
+        if o > 1900 { store8(&NBF + o, 0); print(&NBF); o = 0; }
+    }
+    store8(&NBF + o, 0);
+    print(&NBF);
+    return 0;
+}
+
+# ---------------------------------------------------------------- 复合语句
+# 整份脚本先按行切好（保留原始文本），执行时每行再拷一份到 WB 再切词，
+# 这样循环体可以反复执行 —— run_simple 里的 sh_split 是就地写 0 的。
+var SMB: i64 = 0;
+var SMLN: [1024] i64 = 0;
+var SMLL: [1024] i64 = 0;
+var SMN: i64 = 0;
+var SMNX: i64 = 0;
+var WB: [2048] byte = 0;
+var CND: [2048] byte = 0;
+# for 的每一层都要有自己的「变量名 / 列表文本 / 词数组」——
+# 都用全局单份的话，内层 for 会覆盖外层，`for a in x y; do for b in 1 2` 外层永远是第一轮的值。
+var FVT: [4096] byte = 0;
+var FWT: [128] i64 = 0;
+var FVNT: [512] byte = 0;
+var FVD: i64 = 0;
+
+fn sm_first(p: i64, l: i64, kw: i64) -> i64 {
+    let k: i64 = 0;
+    while load8(kw + k) != 0 { k = k + 1; }
+    if l < k { return 0; }
+    let j: i64 = 0;
+    while j < k {
+        if load8(p + j) != load8(kw + j) { return 0; }
+        j = j + 1;
+    }
+    if l == k { return 1; }
+    let c: i64 = load8(p + k);
+    if c == 32 || c == 9 || c == 59 { return 1; }
+    return 0;
+}
+
+fn sm_after(p: i64, l: i64, kw: i64) -> i64 {
+    let k: i64 = 0;
+    while load8(kw + k) != 0 { k = k + 1; }
+    let j: i64 = k;
+    while j < l && (load8(p + j) == 32 || load8(p + j) == 9) { j = j + 1; }
+    return j;
+}
+
+fn sm_word_at(p: i64, l: i64, w: i64, from: i64) -> i64 {
+    let wl: i64 = 0;
+    while load8(w + wl) != 0 { wl = wl + 1; }
+    let i: i64 = from;
+    while i + wl <= l {
+        let ok: i64 = 1;
+        let j: i64 = 0;
+        while j < wl {
+            if load8(p + i + j) != load8(w + j) { ok = 0; j = wl; } else { j = j + 1; }
+        }
+        if ok == 1 {
+            if i == 0 || load8(p + i - 1) == 32 || load8(p + i - 1) == 9 || load8(p + i - 1) == 59 {
+                if i + wl == l { return i; }
+                let c: i64 = load8(p + i + wl);
+                if c == 32 || c == 9 || c == 59 { return i; }
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn sm_copy(dst: i64, p: i64, from: i64, to: i64) -> i64 {
+    let a: i64 = from;
+    let b: i64 = to;
+    while a < b && (load8(p + a) == 32 || load8(p + a) == 9 || load8(p + a) == 59) { a = a + 1; }
+    while b > a && (load8(p + b - 1) == 32 || load8(p + b - 1) == 9 || load8(p + b - 1) == 59) { b = b - 1; }
+    let l: i64 = b - a;
+    if l < 0 { l = 0; }
+    memcpy(dst, p + a, l);
+    store8(dst + l, 0);
+    return l;
+}
+
+fn sm_strip_hash(p: i64, l: i64) -> i64 {
+    let i: i64 = 0;
+    let sq: i64 = 0;
+    let dq: i64 = 0;
+    while i < l {
+        let c: i64 = load8(p + i);
+        if c == 39 { if dq == 0 { sq = 1 - sq; } }
+        else if c == 34 { if sq == 0 { dq = 1 - dq; } }
+        else if c == 35 && sq == 0 && dq == 0 {
+            if i == 0 || load8(p + i - 1) == 32 || load8(p + i - 1) == 9 || load8(p + i - 1) == 59 {
+                store8(p + i, 0);
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return l;
+}
+
+# 记一段（start 已指到源文本里，长度已 trim）
+fn sm_emit(p: i64, a: i64, b: i64) -> i64 {
+    let s2: i64 = a;
+    let e2: i64 = b;
+    while s2 < e2 && (load8(p + s2) == 32 || load8(p + s2) == 9 || load8(p + s2) == 59) { s2 = s2 + 1; }
+    while e2 > s2 && (load8(p + e2 - 1) == 32 || load8(p + e2 - 1) == 9 || load8(p + e2 - 1) == 59) { e2 = e2 - 1; }
+    if e2 > s2 && SMN < 1024 {
+        store64(&SMLN + SMN * 8, p + s2);
+        store64(&SMLL + SMN * 8, e2 - s2);
+        SMN = SMN + 1;
+    }
+    return 0;
+}
+
+# 位置 j 是否落在块关键字上，返回关键字长度（否则 0）
+# 位置 j 上是某个词 w 吗（词边界为空格 / 制表符 / 分号 / 行尾）
+fn sm_at(p: i64, b: i64, j: i64, w: i64) -> i64 {
+    let l: i64 = strlen(w);
+    if j + l > b { return 0; }
+    let ok: i64 = 1;
+    let k: i64 = 0;
+    while k < l {
+        if load8(p + j + k) != load8(w + k) { ok = 0; k = l; } else { k = k + 1; }
+    }
+    if ok == 0 { return 0; }
+    if j + l == b { return 1; }
+    let c: i64 = load8(p + j + l);
+    if c == 32 || c == 9 || c == 59 { return 1; }
+    return 0;
+}
+
+fn sm_kwlen(p: i64, b: i64, j: i64) -> i64 {
+    if sm_at(p, b, j, "then") == 1 { return 4; }
+    if sm_at(p, b, j, "do") == 1 { return 2; }
+    if sm_at(p, b, j, "else") == 1 { return 4; }
+    if sm_at(p, b, j, "elif") == 1 { return 4; }
+    if sm_at(p, b, j, "fi") == 1 { return 2; }
+    if sm_at(p, b, j, "done") == 1 { return 4; }
+    if sm_at(p, b, j, "esac") == 1 { return 4; }
+    return 0;
+}
+
+fn sm_findsemi(p: i64, from: i64, b: i64) -> i64 {
+    let i: i64 = from;
+    let sq: i64 = 0;
+    let dq: i64 = 0;
+    while i < b {
+        let c: i64 = load8(p + i);
+        if c == 39 { if dq == 0 { sq = 1 - sq; } }
+        else if c == 34 { if sq == 0 { dq = 1 - dq; } }
+        else if c == 59 && sq == 0 && dq == 0 { return i; }
+        i = i + 1;
+    }
+    return b;
+}
+
+# 一行内部再切：`if x; then y; fi` 这种单行写法拆成 4 段，
+# 让按行解析的块逻辑也能吃单行复合语句（脚本里非常常见）。
+fn sm_lsplit(p: i64, a: i64, b: i64) -> i64 {
+    let seg: i64 = a;
+    let i: i64 = a;
+    let sq: i64 = 0;
+    let dq: i64 = 0;
+    while i < b {
+        let c: i64 = load8(p + i);
+        if c == 39 { if dq == 0 { sq = 1 - sq; } }
+        else if c == 34 { if sq == 0 { dq = 1 - dq; } }
+        else if c == 59 && sq == 0 && dq == 0 {
+            let j: i64 = i + 1;
+            while j < b && (load8(p + j) == 32 || load8(p + j) == 9) { j = j + 1; }
+            let kl: i64 = sm_kwlen(p, b, j);
+            if kl > 0 {
+                sm_emit(p, seg, i);
+                let after: i64 = 0;
+                if sm_at(p, b, j, "then") == 1 { after = 1; }
+                if sm_at(p, b, j, "do") == 1 { after = 1; }
+                if sm_at(p, b, j, "else") == 1 { after = 1; }
+                if after == 1 {
+                    # 关键字单独成段，其后内容继续按 ; 切（不能直接跳到下一个分号，
+                    # 否则 `then echo yes; fi` 里的 `echo yes` 会被整段吞掉）
+                    sm_emit(p, j, j + kl);
+                    seg = j + kl;
+                    i = j + kl - 1;
+                } else {
+                    seg = j;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    sm_emit(p, seg, b);
+    return 0;
+}
+
+fn sm_split(src: i64, n: i64) -> i64 {
+    SMN = 0;
+    let i: i64 = 0;
+    let st: i64 = 0;
+    while 1 {
+        let c: i64 = 0;
+        if i < n { c = load8(src + i); }
+        if i >= n || c == 10 {
+            let a: i64 = st;
+            let b: i64 = i;
+            while a < b && (load8(src + a) == 32 || load8(src + a) == 9) { a = a + 1; }
+            while b > a && (load8(src + b - 1) == 32 || load8(src + b - 1) == 9 || load8(src + b - 1) == 13) { b = b - 1; }
+            if b > a {
+                let l2: i64 = sm_strip_hash(src + a, b - a);
+                if l2 > 0 { sm_lsplit(src, a, a + l2); }
+            }
+            if i >= n { return SMN; }
+            st = i + 1;
+        }
+        i = i + 1;
+    }
+    return SMN;
+}
+
+fn sm_open(i: i64) -> i64 {
+    let p: i64 = SMLN[i];
+    let l: i64 = SMLL[i];
+    if sm_first(p, l, "if") == 1 { return 1; }
+    if sm_first(p, l, "while") == 1 { return 1; }
+    if sm_first(p, l, "until") == 1 { return 1; }
+    if sm_first(p, l, "for") == 1 { return 1; }
+    if sm_first(p, l, "case") == 1 { return 1; }
+    return 0;
+}
+
+fn sm_close(i: i64) -> i64 {
+    let p: i64 = SMLN[i];
+    let l: i64 = SMLL[i];
+    if sm_first(p, l, "fi") == 1 { return 1; }
+    if sm_first(p, l, "done") == 1 { return 1; }
+    if sm_first(p, l, "esac") == 1 { return 1; }
+    return 0;
+}
+
+# 从块首找到配对的 fi / done / esac
+fn sm_match_end(i: i64) -> i64 {
+    let d: i64 = 0;
+    let j: i64 = i;
+    while j < SMN {
+        if sm_open(j) == 1 { d = d + 1; }
+        if sm_close(j) == 1 { d = d - 1; }
+        if d <= 0 { return j; }
+        j = j + 1;
+    }
+    return SMN - 1;
+}
+
+# if/elif 之后同层级的 elif / else 行
+fn sm_next_branch(cur: i64, end: i64) -> i64 {
+    let d: i64 = 0;
+    let j: i64 = cur + 1;
+    while j < end {
+        if sm_open(j) == 1 { d = d + 1; }
+        else if sm_close(j) == 1 { d = d - 1; }
+        else if d == 0 {
+            let p: i64 = SMLN[j];
+            let l: i64 = SMLL[j];
+            if sm_first(p, l, "elif") == 1 { return j; }
+            if sm_first(p, l, "else") == 1 { return j; }
+        }
+        j = j + 1;
+    }
+    return end;
+}
+
+fn sm_run_line(i: i64) -> i64 {
+    let p: i64 = SMLN[i];
+    let l: i64 = SMLL[i];
+    memcpy(&WB, p, l);
+    store8(&WB + l, 0);
+    return run_line(&WB);
+}
+
+fn sm_run_text(p: i64) -> i64 {
+    strcpy(&CND, p);
+    return run_line(&CND);
+}
+
+fn sm_if(i: i64, upto: i64) -> i64 {
+    let end: i64 = sm_match_end(i);
+    let cur: i64 = i;
+    let done: i64 = 0;
+    while done == 0 {
+        let p: i64 = SMLN[cur];
+        let l: i64 = SMLL[cur];
+        let is_elif: i64 = 0;
+        let kw: i64 = "if";
+        if sm_first(p, l, "elif") == 1 { kw = "elif"; is_elif = 1; }
+        let of: i64 = sm_after(p, l, kw);
+        let tof: i64 = sm_word_at(p, l, "then", of);
+        let ce: i64 = l;
+        if tof >= 0 { ce = tof; }
+        sm_copy(&CND, p, of, ce);
+        sm_run_text(&CND);
+        let nb: i64 = sm_next_branch(cur, end);
+        if LAST == 0 {
+            sm_exec(cur + 1, nb);
+            done = 1;
+        } else {
+            if nb < end && sm_first(SMLN[nb], SMLL[nb], "elif") == 1 {
+                cur = nb;
+            }
+            else if nb < end && sm_first(SMLN[nb], SMLL[nb], "else") == 1 {
+                sm_exec(nb + 1, end);
+                done = 1;
+            }
+            else { done = 1; }
+        }
+    }
+    SMNX = end;
+    return LAST;
+}
+
+fn sm_while(i: i64, upto: i64, neg: i64) -> i64 {
+    let end: i64 = sm_match_end(i);
+    let p: i64 = SMLN[i];
+    let l: i64 = SMLL[i];
+    let kw: i64 = "while";
+    if neg == 1 { kw = "until"; }
+    let of: i64 = sm_after(p, l, kw);
+    let dof: i64 = sm_word_at(p, l, "do", of);
+    let ce: i64 = l;
+    if dof >= 0 { ce = dof; }
+    sm_copy(&CND, p, of, ce);
+    let run: i64 = 1;
+    let cnt: i64 = 0;
+    while run == 1 {
+        sm_run_text(&CND);
+        let ok: i64 = 0;
+        if LAST == 0 { ok = 1; }
+        if neg == 1 { ok = 1 - ok; }
+        if ok == 0 { run = 0; }
+        if run == 1 {
+            sm_exec(i + 1, end);
+            cnt = cnt + 1;
+            if cnt > 20000 {
+                print("msh: 循环次数过多，已中断\n");
+                run = 0;
+            }
+        }
+    }
+    SMNX = end;
+    return LAST;
+}
+
+fn sm_for(i: i64, upto: i64) -> i64 {
+    let end: i64 = sm_match_end(i);
+    let p: i64 = SMLN[i];
+    let l: i64 = SMLL[i];
+    let dep: i64 = FVD;
+    if dep >= 8 {
+        print("msh: for 嵌套超过 8 层
+");
+        SMNX = end;
+        return 1;
+    }
+    FVD = dep + 1;
+    let lo: i64 = &FVT + dep * 512;
+    let no: i64 = &FWT + dep * 128;
+    let vb: i64 = &FVNT + dep * 64;
+    let of: i64 = sm_after(p, l, "for");
+    let ve: i64 = of;
+    while ve < l && load8(p + ve) != 32 && load8(p + ve) != 9 && load8(p + ve) != 59 { ve = ve + 1; }
+    memcpy(vb, p + of, ve - of);
+    store8(vb + (ve - of), 0);
+    let ino: i64 = sm_word_at(p, l, "in", ve);
+    let dof: i64 = sm_word_at(p, l, "do", ve);
+    let e2: i64 = l;
+    if dof >= 0 { e2 = dof; }
+    let ls: i64 = ve;
+    if ino >= 0 { ls = ino + 2; }
+    sm_copy(lo, p, ls, e2);
+    let nv: i64 = 0;
+    if strlen(lo) > 0 { nv = sh_split(lo, no); }
+    if nv > 16 { nv = 16; }
+    let k: i64 = 0;
+    while k < nv {
+        strcpy(&PB, vb);
+        strcat(&PB, "=");
+        strcat(&PB, load64(no + k * 8));
+        sh_setenv(&PB);
+        sm_exec(i + 1, end);
+        k = k + 1;
+    }
+    FVD = dep;
+    SMNX = end;
+    return LAST;
+}
+
+fn sm_exec(i0: i64, upto: i64) -> i64 {
+    let i: i64 = i0;
+    let run: i64 = 1;
+    while i < upto && run == 1 {
+        if sm_close(i) == 1 {
+            SMNX = i;
+            run = 0;
+        }
+        if run == 1 {
+            let p: i64 = SMLN[i];
+            let l: i64 = SMLL[i];
+            if sm_first(p, l, "if") == 1 { sm_if(i, upto); i = SMNX + 1; }
+            else if sm_first(p, l, "while") == 1 { sm_while(i, upto, 0); i = SMNX + 1; }
+            else if sm_first(p, l, "until") == 1 { sm_while(i, upto, 1); i = SMNX + 1; }
+            else if sm_first(p, l, "for") == 1 { sm_for(i, upto); i = SMNX + 1; }
+            else if sm_first(p, l, "case") == 1 {
+                print("msh: case 语句暂不支持\n");
+                SMNX = sm_match_end(i);
+                LAST = 2;
+                i = SMNX + 1;
+            }
+            else if sm_first(p, l, "then") == 1 { i = i + 1; }
+            else if sm_first(p, l, "do") == 1 { i = i + 1; }
+            else if sm_first(p, l, "else") == 1 { i = i + 1; }
+            else if sm_first(p, l, "elif") == 1 { i = i + 1; }
+            else { sm_run_line(i); i = i + 1; }
+        }
+    }
     return LAST;
 }
 
@@ -654,19 +1328,11 @@ fn env_bootstrap() -> i64 {
 
 # 多行命令串：终端信封会把多行一次性交给 -lc
 fn run_script(s: i64) -> i64 {
-    let i: i64 = 0;
-    let ls: i64 = s;
-    while 1 {
-        let c: i64 = load8(s + i);
-        if c == 10 || c == 0 {
-            store8(s + i, 0);
-            let t: i64 = trim(ls);
-            if load8(t) != 0 { run_line(t); }
-            if c == 0 { return LAST; }
-            ls = s + i + 1;
-        }
-        i = i + 1;
-    }
+    SMB = s;
+    let n: i64 = strlen(s);
+    sm_split(s, n);
+    SMNX = 0;
+    sm_exec(0, SMN);
     return LAST;
 }
 
