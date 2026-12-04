@@ -25,6 +25,10 @@ var FNS: [64] i64 = 0;
 var FNE: [64] i64 = 0;
 var ARGC: i64 = 0;
 var ARGV: [16] i64 = 0;
+# 位置参数的稳定副本：ARGV 原来直接存 TOKS 指针，而 TOKS 指向每次 run_simple
+# 都会重写的 XB 展开缓冲 —— 函数体里下一条命令一跑，"$@" 就指到上一条命令的
+# 展开结果上（实测报 `command not found: Mr-enter n=1`）。按调用深度分槽拷文本。
+var AVS: [18432] byte = 0;
 var RETFLAG: i64 = 0;
 var RETV: i64 = 0;
 var FCD: i64 = 0;
@@ -1378,6 +1382,69 @@ fn run_simple(line: i64) -> i64 {
         return LAST;
     }
 
+    # `<` / `0<`：输入重定向。没有它 `more </dev/null` 拿不到 EOF，
+    # stdin 还挂在终端上，more 会进分页交互——真机上就是"卡住"
+    let rin: i64 = 0 - 1;
+    i = 0;
+    while i < n {
+        if streq(TOKS[i], "<") == 1 { rin = i; }
+        if streq(TOKS[i], "0<") == 1 { rin = i; }
+        i = i + 1;
+    }
+    if rin >= 0 && rin + 1 < n {
+        let ipath: i64 = TOKS[rin + 1];
+        store64(&TOKS + rin * 8, 0);
+        let k7: i64 = rin;
+        while k7 + 2 < n {
+            store64(&TOKS + k7 * 8, load64(&TOKS + (k7 + 2) * 8));
+            k7 = k7 + 1;
+        }
+        store64(&TOKS + (n - 2) * 8, 0);
+        n = n - 2;
+        let ifd: i64 = syscall(2, ipath, 0, 0, 0, 0, 0);
+        if ifd < 0 {
+            print("msh: cannot open ");
+            print(ipath);
+            print_nl();
+            LAST = 1;
+            return 1;
+        }
+        let savin: i64 = syscall(32, 0, 0, 0, 0, 0, 0);
+        if savin >= 0 { sh_dup2(ifd, 0); }
+        let rcin: i64 = 0;
+        if n > 0 {
+            if is_assign(TOKS[0]) == 1 {
+                expand_into(TOKS[0], &AB);
+                sh_setenv(&AB);
+                rcin = 0;
+            } else {
+                let fki: i64 = sm_find_func(TOKS[0]);
+                if fki >= 0 { rcin = sm_call(fki, n); }
+                else {
+                    n = try_glob(n);
+                    UO = 0;
+                    let ui: i64 = 0;
+                    while ui < n {
+                        store64(&TOKS + ui * 8, unq(TOKS[ui]));
+                        ui = ui + 1;
+                    }
+                    if builtin(n) == 1 { rcin = LAST; }
+                    else {
+                        rcin = sh_run(&TOKS);
+                        if rcin == 127 { print("msh: command not found\n"); }
+                        else { if rcin == 126 { print("msh: cannot exec\n"); } }
+                    }
+                }
+            }
+        }
+        if savin >= 0 {
+            sh_dup2(savin, 0);
+            syscall(3, savin, 0, 0, 0, 0, 0);
+        }
+        syscall(3, ifd, 0, 0, 0, 0, 0);
+        LAST = rcin;
+        return rcin;
+    }
     # `1>&2` / `>&2` / `2>&1`：fd 复制式重定向（dup2 后执行，再恢复）
     let rd: i64 = 0 - 1;
     let rsrc: i64 = 1;
@@ -2105,8 +2172,17 @@ fn sm_call(fk: i64, n: i64) -> i64 {
     if ARGC > 9 { ARGC = 9; }
     let k: i64 = 0;
     while k < 9 {
-        if k + 1 < n { store64(&ARGV + k * 8, load64(&TOKS + (k + 1) * 8)); }
-        else { store64(&ARGV + k * 8, 0); }
+        if k + 1 < n {
+            let asrc: i64 = load64(&TOKS + (k + 1) * 8);
+            let aslot: i64 = &AVS + (dep * 9 + k) * 256;
+            let aq: i64 = 0;
+            while load8(asrc + aq) != 0 && aq < 250 {
+                store8(aslot + aq, load8(asrc + aq));
+                aq = aq + 1;
+            }
+            store8(aslot + aq, 0);
+            store64(&ARGV + k * 8, aslot);
+        } else { store64(&ARGV + k * 8, 0); }
         k = k + 1;
     }
     sm_args_export();
@@ -2241,11 +2317,74 @@ fn sm_shell(i: i64, upto: i64) -> i64 {
     return LAST;
 }
 
+# 重定向操作符前后补空格：`</dev/null` / `2>/tmp/x` 这种紧贴写法要先拆开，
+# 否则分词器会把整个 `</dev/null` 当一个参数（真机上 `more </dev/null` 就是这样卡住的）
+fn red_space(src: i64, dst: i64, l: i64) -> i64 {
+    let q: i64 = 0;
+    let w: i64 = 0;
+    let sq: i64 = 0;
+    let dq: i64 = 0;
+    while q < l {
+        let c: i64 = load8(src + q);
+        if c == 39 && dq == 0 {
+            sq = 1 - sq;
+            store8(dst + w, c);
+            w = w + 1;
+            q = q + 1;
+        } else if c == 34 && sq == 0 {
+            dq = 1 - dq;
+            store8(dst + w, c);
+            w = w + 1;
+            q = q + 1;
+        } else if (c == 60 || c == 62) && sq == 0 && dq == 0 {
+            let ins: i64 = 1;
+            if w > 0 {
+                let pv: i64 = load8(dst + w - 1);
+                if pv == 32 || pv == 40 { ins = 0; }
+                # `2>` / `1>&2` 里的数字是 fd 前缀，不能和操作符拆开
+                if (pv == 48 || pv == 49 || pv == 50) && (w == 1 || load8(dst + w - 2) == 32) { ins = 0; }
+            }
+            if ins == 1 {
+                store8(dst + w, 32);
+                w = w + 1;
+            }
+            store8(dst + w, c);
+            w = w + 1;
+            if c == 62 && load8(src + q + 1) == 62 {
+                store8(dst + w, 62);
+                w = w + 1;
+                q = q + 1;
+            }
+            if c == 62 && load8(src + q + 1) == 38 {
+                store8(dst + w, 38);
+                w = w + 1;
+                q = q + 1;
+                while load8(src + q + 1) >= 48 && load8(src + q + 1) <= 57 {
+                    store8(dst + w, load8(src + q + 1));
+                    w = w + 1;
+                    q = q + 1;
+                }
+            } else {
+                if load8(src + q + 1) != 32 && load8(src + q + 1) != 0 {
+                    store8(dst + w, 32);
+                    w = w + 1;
+                }
+            }
+            q = q + 1;
+        } else {
+            store8(dst + w, c);
+            w = w + 1;
+            q = q + 1;
+        }
+    }
+    store8(dst + w, 0);
+    return w;
+}
+
 fn sm_run_line(i: i64) -> i64 {
     let p: i64 = SMLN[i];
     let l: i64 = SMLL[i];
-    memcpy(&WB, p, l);
-    store8(&WB + l, 0);
+    red_space(p, &WB, l);
     return run_line(&WB);
 }
 
